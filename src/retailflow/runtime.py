@@ -18,7 +18,7 @@ from react_agent.context import Context
 from react_agent.graph import make_retail_graph
 from react_agent.utils import load_chat_model
 from retailflow.environment import RetailEnvironment
-from retailflow.receipts import mixed_item_receipt_reply, return_exchange_savings_reply
+from retailflow.receipts import confirmed_returns, mixed_item_receipt_reply, return_exchange_savings_reply
 from retailflow.cancel_goals import is_explicit_all_pending_request
 from retailflow.upstream.paths import RETAIL_DB_PATH
 
@@ -279,6 +279,14 @@ class RetailRuntime:
             if remaining:
                 text += f"Remaining items were not returned and are not eligible for another return in this order: {remaining}. "
             text += "The policy expects return instructions by email; this local application sends no real email."
+            start = next((index for index in range(len(messages) - 1, -1, -1)
+                          if messages[index].additional_kwargs.get("request_start")), 0)
+            receipts = confirmed_returns(messages[start:], order["user_id"])
+            if any(receipt["proposal_id"] == confirmed_outcome["proposal_id"] for receipt in receipts):
+                for receipt in receipts:
+                    if receipt["order_id"] != order["order_id"]:
+                        items = ", ".join(item["name"] for item in receipt["return_details"]["items"])
+                        text += f" Return also requested for order {receipt['order_id']}: {items}."
             text += return_exchange_savings_reply(messages, order, products)
             if config.get("catalog_availability_facts", False):
                 products = {}

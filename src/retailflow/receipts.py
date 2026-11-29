@@ -19,6 +19,22 @@ def _active_request(messages):
     return active, opening
 
 
+def confirmed_returns(active, user_id):
+    """Return verified receipts for proposals created in this customer request."""
+    proposals, receipts = set(), {}
+    name = "return_delivered_order_items"
+    for message in active:
+        if isinstance(message, ToolMessage) and message.name == name:
+            result = json.loads(message.content)
+            if result.get("code") == "CONFIRMATION_REQUIRED":
+                proposals.add(result["proposal_id"])
+        if message.additional_kwargs.get("committed_tool") == name:
+            receipt = json.loads(message.content.removeprefix("Application outcome: "))
+            if receipt.get("user_id") == user_id and receipt.get("proposal_id") in proposals:
+                receipts[receipt["proposal_id"]] = receipt
+    return list(receipts.values())
+
+
 def _verified_catalogs(active, products):
     catalogs = {}
     for message in active:

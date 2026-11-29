@@ -49,6 +49,25 @@ def product_order_candidates(customer_text, business, user_id, order_ids):
     return candidates if len(candidates) <= 8 else []
 
 
+def other_order_return(text, business, user_id, completed_order):
+    """Resolve an explicit additional return only when its item is unique."""
+    if re.search(r"\b(?:if|unless|until|only|instead|before|after|do not|don['’]t)\b", text, re.I):
+        return None
+    request = re.search(r"(?:^|[.!?]\s+)(?:I (?:also )?(?:want|would like) to |(?:also |please )*)"
+                        r"return (?:the |my )?([\w -]+?) (?:from|in) (?:my other|the other|another) order\.?$", text, re.I)
+    if not request:
+        return None
+    item_name = request[1].casefold().replace("-", " ")
+    matches = [(order, item) for order_id in business["users"][user_id]["orders"]
+               if order_id != completed_order and (order := business["orders"].get(order_id))
+               and order["user_id"] == user_id
+               for item in order["items"] if item["name"].casefold().replace("-", " ") == item_name]
+    if len(matches) == 1 and matches[0][0]["status"] == "delivered":
+        order, item = matches[0]
+        return {"tool": "return_delivered_order_items", "order_id": order["order_id"], "item_id": item["item_id"]}
+    return None
+
+
 def single_item_exchange(text, business, user_id, selection=None):
     """Resolve a literal single-item exchange and supported relative clothing sizes."""
     if not user_id:

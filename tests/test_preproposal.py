@@ -8,6 +8,31 @@ from langchain_core.messages import AIMessage, ToolMessage
 from test_agent_loop import call, runtime
 
 
+def test_other_order_return_abstains_on_conditions_ambiguity_and_ineligible_orders():
+    from retailflow.preproposal import other_order_return
+
+    item = {"item_id": "reader", "name": "E-Reader"}
+    order = {"user_id": "owner", "status": "delivered", "items": [item]}
+    business = {"users": {"owner": {"orders": ["#W1", "#W2", "#W3"]}}, "orders": {
+        "#W1": {**order, "order_id": "#W1"},
+        "#W2": {**order, "order_id": "#W2"},
+        "#W3": {**order, "order_id": "#W3", "user_id": "someone-else"},
+    }}
+
+    def resolve(text):
+        return other_order_return(text, business, "owner", "#W1")
+
+    request = "Please return the e-reader from my other order."
+    assert resolve(request)["order_id"] == "#W2"
+    assert resolve("Only if the other refund fails. " + request) is None
+    assert resolve(request + " Wait, I changed my mind.") is None
+    business["orders"]["#W3"]["user_id"] = "owner"
+    assert resolve(request) is None
+    business["orders"]["#W3"]["user_id"] = "someone-else"
+    business["orders"]["#W2"]["status"] = "return requested"
+    assert resolve(request) is None
+
+
 def test_address_lookup_shows_owned_candidate_from_city_and_product(tmp_path):
     agent, model, config = runtime(tmp_path, [
         call("find_user_id_by_name_zip", {"first_name": "Lucas", "last_name": "Santos", "zip": "80239"}, "identity"),

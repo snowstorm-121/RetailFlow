@@ -931,3 +931,93 @@ def test_text_proposal_recovery_keeps_exchange_intent_after_identity_reply(tmp_p
         assert worker.environment.get_order("exchange-draft", order)["status"] == "delivered"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("replacement_refused", [False, True])
+def test_exchange_recovers_when_model_confuses_old_item_stock_with_eligibility(tmp_path, replacement_refused):
+    email, order = "amelia.gonzalez4271@example.com", "#W7209932"
+    args = {"order_id": order, "item_ids": ["5047954489"], "new_item_ids": ["9354168549"],
+            "payment_method_id": "gift_card_2611937"}
+    draft = "The original item is unavailable (out of stock), so it cannot be exchanged."
+    if replacement_refused:
+        draft = "The original item is out of stock and your requested replacement is also unavailable, so I cannot proceed."
+    worker, model, config = runtime(tmp_path, [
+        call("find_user_id_by_email", {"email": email}, "identity"),
+        call("get_order_details", {"order_id": order}, "order"),
+        call("get_product_details", {"product_id": "9523456873"}, "catalog"),
+        AIMessage(content=draft),
+        call("exchange_delivered_order_items", args, "exchange"),
+    ], state_tool_filter=True)
+    result = asyncio.run(worker.run_turn("old-variant", {"kind": "message", "text":
+        f"My email is {email}. In {order}, exchange my blue small polyester V-neck T-shirt for a red XXL "
+        "cotton crew-neck T-shirt. Use my gift card for the price difference."}, config))
+    if replacement_refused:
+        assert result["status"] == "answered"
+        assert result["usage"]["dialogue_repairs"] == 0
+        assert worker.environment.pending_proposal("old-variant") is None
+        return
+    assert result["status"] == "needs_confirmation"
+    assert result["request"]["args"] == args
+    assert result["usage"]["dialogue_repairs"] == 1
+    assert "only to the replacement" in model.inputs[-1][0].content
+    assert all(draft not in message.content for message in model.inputs[-1])
+    assert worker.environment.get_order("old-variant", order)["status"] == "delivered"
+
+
+@pytest.mark.parametrize("native_finish", [True, False])
+def test_revised_return_continues_to_another_order_after_confirmation(tmp_path, native_finish):
+    first_order, other_order = "#W7553978", "#W3239882"
+    initial = {"order_id": first_order, "item_ids": ["4545791457", "3098764622"],
+               "payment_method_id": "credit_card_5902940"}
+    revised = {**initial, "item_ids": [*initial["item_ids"], "1631806422"]}
+    other = {**initial, "order_id": other_order, "item_ids": ["9494281769"]}
+    worker, model, config = runtime(tmp_path, [
+        call("find_user_id_by_name_zip", {"first_name": "Mei", "last_name": "Ahmed", "zip": "78705"}, "identity"),
+        call("get_order_details", {"order_id": first_order}, "initial-order"),
+        call("return_delivered_order_items", initial, "initial"),
+        call("return_delivered_order_items", revised, "revised"),
+        call("return_delivered_order_items", revised, "repeat"),
+        call("get_order_details", {"order_id": other_order}, "other-order"),
+        AIMessage(content="Please make a new request for the other order."),
+        (call("return_delivered_order_items", other, "other-return") if native_finish
+         else AIMessage(content="Both returns were recorded.")),
+        AIMessage(content="Both returns were recorded."),
+    ], state_tool_filter=True, return_receipt_response=True)
+
+    async def run():
+        thread = "other-order-return"
+        def message(text):
+            return worker.run_turn(thread, {"kind": "message", "text": text}, config)
+
+        def decision(proposal, accepted):
+            return worker.run_turn(thread, {"kind": "confirmation", "accepted": accepted,
+                "proposal_id": proposal["request"]["proposal_id"]}, config)
+
+        first = await message("Mei Ahmed ZIP 78705. Return the two skateboards and refund my credit card.")
+        assert first["status"] == "needs_confirmation"
+        assert (await decision(first, False))["status"] == "refused"
+        update = await message("Wait, add the smart watch to this return. I also want to return the e-reader from my other order.")
+        assert update["status"] == "needs_confirmation"
+        continuation = await decision(update, True)
+        if not native_finish:
+            assert continuation["status"] == "failed"
+            assert continuation["failure_reason"] == "return_continuation_incomplete"
+            assert worker.environment.pending_proposal(thread) is None
+            assert worker.environment.get_order(thread, first_order)["status"] == "return requested"
+            assert worker.environment.get_order(thread, other_order)["status"] == "delivered"
+            return
+        assert continuation["status"] == "needs_confirmation"
+        assert continuation["request"]["args"] == other
+        assert continuation["usage"]["focused_prose_repairs"] == 1
+        repeated = next(m for m in worker.load_messages(thread) if isinstance(m, ToolMessage) and m.tool_call_id == "repeat")
+        assert repeated.status == "error"
+        assert worker.environment.get_order(thread, other_order)["status"] == "delivered"
+        assert worker.environment.receipt_for_proposal(thread, first["request"]["proposal_id"]) is None
+        assert worker.environment.receipt_for_proposal(thread, continuation["request"]["proposal_id"]) is None
+        final = await decision(continuation, True)
+        assert final["status"] == "answered"
+        assert all(value in final["text"] for value in (first_order, other_order, "E-Reader", "Smart Watch"))
+        assert worker.environment.get_order(thread, other_order)["status"] == "return requested"
+        assert len(model.inputs) == 9
+
+    asyncio.run(run())

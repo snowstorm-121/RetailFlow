@@ -205,13 +205,14 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
     from retailflow.context import ContextBudgetExceeded, build_model_context
     from retailflow.preproposal import (address_copy_target, address_order_candidates, cross_product_cancel_target,
                                         false_cancellation_claim, inventory_order_request, item_cancel_fallbacks,
-                                        item_change_targets, item_order_excluded, preserved_variant_conflicts,
+                                        item_change_targets, item_order_excluded, other_order_return, preserved_variant_conflicts,
                                         preferred_variant_matches, product_order_candidates, requested_variants,
                                         single_item_exchange, wrong_item_target)
     from retailflow.address_followups import (advisory_opening, explicit_address_steps, matching_variants,
                                               processing_guarantee_fact, verified_address_reply)
     from retailflow.cancel_goals import GOAL_TOOL, GOAL_PROMPT, validate_goal, goal_progress
     from retailflow.cancel_goals import GOAL_REFERENCE_TOOL, GOAL_REFERENCE_PROMPT, goal_reference_input, resolve_goal_references
+    from retailflow.receipts import confirmed_returns
 
     config = config or {}
     metrics.setdefault("dialogue_repairs", 0)
@@ -499,6 +500,24 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         item_targets = item_change_targets(opening, session["business"], session["user_id"])
         dependent_choice = re.search(r"\b(?:if (?:you can )?only (?:do )?one|whichever|"
                                      r"(?:choose|pick) the (?:one|option) that (?:saves|costs))\b", opening, re.I)
+        if focused_step is None and config.get("confirmed_this_turn") and session.get("user_id"):
+            returns = confirmed_returns(active_messages, session["user_id"])
+            if returns:
+                focused_step = other_order_return(opening.strip(), session["business"],
+                                                  session["user_id"], returns[0]["order_id"])
+        continue_return = bool(focused_step and focused_step["tool"] == "return_delivered_order_items")
+        if continue_return:
+            focused_step["order_lookup_required"] = (session["target_order_id"] != focused_step["order_id"] or not any(
+                isinstance(message, ToolMessage) and message.name == "get_order_details" and message.status == "success"
+                and (read := json.loads(message.content)["data"])["order_id"] == focused_step["order_id"]
+                and read["user_id"] == session["user_id"] and read["status"] == "delivered"
+                for message in active_messages))
+            prompt += ("\nA return for one order is confirmed. The customer separately requested a return in another order. "
+                       "It needs its own native proposal and confirmation. Never repeat the confirmed return. "
+                       "Use the customer's refund preference and verify eligible payment methods. Next step: "
+                       + json.dumps(focused_step, ensure_ascii=False))
+            if focused_step["order_lookup_required"]:
+                prompt += " First call get_order_details for " + focused_step["order_id"] + "."
         continue_item_change = False
         if (focused_step is None and config.get("confirmed_this_turn") and len(item_targets) == 1 and outcomes
                 and not dependent_choice and outcomes[-1].additional_kwargs.get("committed_tool") == "return_delivered_order_items"
@@ -547,6 +566,21 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                        "drawing conclusions. Verify the city and requested item in that order. Address candidates are "
                        "search hints, not evidence that a shipping or account address should be changed.")
         inventory_text, _ = inventory_request(active_messages)
+        latest = state["messages"][-1]
+        exchange_stock_hint = "Availability applies only to the replacement variant. An out-of-stock original item can still be exchanged."
+        exchange_stock_repair = latest.additional_kwargs.get("exchange_stock_repair")
+        exchange_stock_checked = False
+        if (session.get("target_order_status") == "delivered" and re.search(r"\bexchange\b", inventory_text, re.I)
+                and isinstance(latest, ToolMessage) and latest.name == "get_product_details" and latest.status == "success"):
+            catalog = json.loads(latest.content)["data"]
+            order = session["business"]["orders"][session["target_order_id"]]
+            variants = catalog["variants"]
+            exchange_stock_checked = (any(variant["available"] for variant in variants.values())
+                                      and any(item["product_id"] == catalog["product_id"]
+                                              and variants.get(item["item_id"], {}).get("available") is False
+                                              for item in order["items"]))
+        if exchange_stock_checked or exchange_stock_repair:
+            prompt += "\nExchange policy: " + exchange_stock_hint
         lookup_request_id = active_messages[0].id if inventory_text else None
         if lookup_request_id and any(message.name == "get_user_details"
                 and message.additional_kwargs.get("product_lookup_request_id") == lookup_request_id
@@ -585,10 +619,9 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                                           {"context_budget_tokens": budget, "structured_context": config.get("structured_context", True),
                                            "product_lookup_request_id": lookup_request_id,
                                            "required_outcome_ids": {message.id for message in outcomes}
-                                           if address_request or remaining_question or continue_item_change else set()})
+                                           if address_request or remaining_question or continue_item_change or continue_return else set()})
         except ContextBudgetExceeded:
             return {"status": "budget_exceeded", "failure_reason": "context_budget"}
-        latest = state["messages"][-1]
         repair = (isinstance(latest, SystemMessage) and latest.additional_kwargs.get("protocol_feedback"))
         missing_identity = (isinstance(latest, ToolMessage) and
                             json.loads(latest.content).get("code") == "MISSING_USER_INFORMATION")
@@ -602,6 +635,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         if focused_step:
             offered = [tool for tool in offered if tool["function"]["name"] not in WRITE_TOOLS
                        or (not focused_step.get("catalog_lookup_required")
+                           and not focused_step.get("order_lookup_required")
                            and tool["function"]["name"] == focused_step["tool"])]
         if focused_prose:
             scope_tools = {focused_step["tool"], "get_user_details", "get_order_details", "get_product_details", "ask_user"}
@@ -639,6 +673,8 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                       "If the operation is ineligible, explain why. Never claim a write without its own receipt.")
             if focused_step.get("catalog_lookup_required"):
                 prompt += " First read next_step.product_id using get_product_details."
+            if focused_step.get("order_lookup_required"):
+                prompt += " First read next_step.order_id using get_order_details."
             customer_texts = [message.content for message in active_messages
                               if isinstance(message, HumanMessage) and isinstance(message.content, str)
                               and message.content != "I explicitly confirm the displayed proposal."]
@@ -648,7 +684,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             visible = [HumanMessage(content=json.dumps(payload, ensure_ascii=False),
                                     additional_kwargs={"protocol_retry_input": True})]
             model_messages = [SystemMessage(content=prompt), *visible]
-        draft_repair = repair == "proposal" and latest.additional_kwargs.get("text_proposal_draft")
+        draft_repair = repair == "proposal" and (latest.additional_kwargs.get("text_proposal_draft") or exchange_stock_repair)
         proposal_repair_active = proposal_repair_active or (
             repair == "proposal" and not draft_repair and config.get("isolated_proposal_repair", False))
         proposal_repair = proposal_repair_active or draft_repair
@@ -785,7 +821,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             if copy_read and latest.name == "get_order_details":
                 read_order = json.loads(latest.content)["data"]["order_id"]
                 copy_read = read_order in {copy["source_order_id"], copy["destination_order_id"]}
-            if ((copy_read or continue_item_change or (focused_step and state["model_calls"] == 0))
+            if ((copy_read or continue_item_change or continue_return or (focused_step and state["model_calls"] == 0))
                     and not continuation_checked and state["model_calls"] + 1 < review_budget
                     and not _requests_information(response.content) and not _is_text_tool_action(response.content)):
                 continuation_checked = True
@@ -798,6 +834,19 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                             "If the step is genuinely ineligible, explain the reason using verified facts.",
                     additional_kwargs={"protocol_feedback": "focused_prose"},
                 )
+                persist(state, [response, feedback])
+                return {"messages": [response, feedback], "model_calls": state["model_calls"] + 1, "status": "repairing"}
+            if (exchange_stock_checked and "exchange_delivered_order_items" in input_record["tool_names"]
+                    and state["model_calls"] + 1 < review_budget and not metrics["dialogue_repairs"]
+                    and isinstance(response.content, str)
+                    and re.search(r"\b(?:original|old) (?:item|variant) is (?:currently )?"
+                                  r"\b(?:out of stock|unavailable|not available)(?:\s*\([^)]*\))?[,;]?\s+"
+                                  r"(?:so|therefore) (?:it |I |we )?(?:cannot|can't) (?:be exchanged|proceed|process|exchange)\b",
+                                  response.content, re.I)):
+                metrics["dialogue_repairs"] += 1
+                feedback = SystemMessage(content=exchange_stock_hint, additional_kwargs={
+                    "protocol_feedback": "proposal", "exchange_stock_repair": True,
+                })
                 persist(state, [response, feedback])
                 return {"messages": [response, feedback], "model_calls": state["model_calls"] + 1, "status": "repairing"}
             if (progress is not None and not progress["complete"]
@@ -918,6 +967,9 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                 })
                 persist(state, [response, feedback])
                 return {"messages": [response, feedback], "model_calls": state["model_calls"] + 1, "status": "repairing"}
+            if continue_return:
+                return {"messages": [response], "model_calls": state["model_calls"] + 1,
+                        "status": "failed", "failure_reason": "return_continuation_incomplete"}
             if (item_targets and isinstance(text, str) and isinstance(latest, ToolMessage)
                     and latest.name in IDENTITY_TOOLS and latest.status == "success"
                     and not metrics.get("authenticated_lookup_retries") and state["model_calls"] + 1 < review_budget
