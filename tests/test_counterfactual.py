@@ -1,0 +1,111 @@
+import asyncio
+import json
+
+import pytest
+
+from langchain_core.messages import AIMessage
+
+from test_agent_loop import call, runtime
+
+
+FIRST_ORDER, OTHER_ORDER = "#W5490111", "#W7387996"
+FIRST = {"order_id": FIRST_ORDER, "item_ids": ["1421289881", "4579334072", "4947717507", "6117189161"],
+         "payment_method_id": "credit_card_3124723"}
+OTHER = {"order_id": OTHER_ORDER, "item_ids": ["5796612084"], "payment_method_id": "paypal_9497703"}
+RETURN = "return_delivered_order_items"
+
+
+def action(args):
+    return {"name": RETURN, "args": args}
+
+
+def test_simulation_isolates_branches_and_checks_order_access(tmp_path):
+    from conftest import STATE_REF
+    from retailflow.counterfactual import simulate_plans
+    from retailflow.environment import RetailEnvironment
+
+    environment = RetailEnvironment(tmp_path / "retail.sqlite")
+    environment.create_session("dry-run", STATE_REF)
+    environment.dispatch_tool("dry-run", "find_user_id_by_email", {"email": "mia.garcia2723@example.com"})
+    before = environment.state_hash("dry-run")
+    session = environment.load_session("dry-run")
+    plans = [[action(FIRST), action(FIRST)], [action(FIRST), action(OTHER)]]
+    results = simulate_plans(session, {FIRST_ORDER, OTHER_ORDER}, plans)
+    assert [plan["feasible"] for plan in results] == [False, True]
+    assert results[0]["steps"][1]["code"] == "POLICY_DENIED"
+    assert [step["order_id"] for step in results[1]["steps"]] == [FIRST_ORDER, OTHER_ORDER]
+    assert simulate_plans(session, {FIRST_ORDER}, [[action(OTHER)]])[0]["steps"][0]["code"] == "UNVERIFIED_ORDER"
+    assert environment.state_hash("dry-run") == before
+    assert environment.pending_proposal("dry-run") is None
+
+    another = "exchange-dry-run"
+    environment.create_session(another, STATE_REF)
+    environment.dispatch_tool(another, "find_user_id_by_email", {"email": "isabella.johansson9391@example.com"})
+    target = "#W7181492"
+    order = environment.get_order(another, target)
+    product_id = next(item["product_id"] for item in order["items"] if item["item_id"] == "8118291112")
+    exchange = [[{"name": "exchange_delivered_order_items", "args": {"order_id": target, "item_ids": ["8118291112"],
+                  "new_item_ids": ["8277474082"], "payment_method_id": "paypal_3024827"}}]]
+    session = environment.load_session(another)
+    assert simulate_plans(session, {target}, exchange)[0]["steps"][0]["code"] == "UNVERIFIED_REPLACEMENT"
+    catalog = environment.dispatch_tool(another, "get_product_details", {"product_id": product_id})["data"]
+    assert simulate_plans(session, {target}, exchange, [catalog])[0]["feasible"]
+
+
+@pytest.mark.parametrize("outcome", ["complete", "revise", "unsafe_selection", "premature_handoff"])
+def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
+    draft = {**FIRST, "payment_method_id": OTHER["payment_method_id"]}
+    fallback = [action(FIRST), action(OTHER)]
+    worker, model, config = runtime(tmp_path, [
+        call("find_user_id_by_email", {"email": "mia.garcia2723@example.com"}, "identity"),
+        call("get_order_details", {"order_id": FIRST_ORDER}, "first-read"),
+        call("get_order_details", {"order_id": OTHER_ORDER}, "other-read"),
+        (call("transfer_to_human_agents", {"summary": "Cannot refund to the other order's payment method."}, "draft")
+         if outcome == "premature_handoff" else call(RETURN, draft, "draft")),
+        call("submit_retail_plans", {"plans": [[action(draft)], fallback]}, "plans"),
+        call("choose_retail_plan", {"index": 0 if outcome == "unsafe_selection" else 1}, "review"),
+        call(RETURN, FIRST, "stage-first"),
+        *([call("get_order_details", {"order_id": OTHER_ORDER}, "new-read")] if outcome == "revise" else []),
+        call(RETURN, OTHER, "stage-other"),
+        AIMessage(content="The two return requests were recorded."),
+    ], max_model_calls_per_turn=10, counterfactual_team=True, return_receipt_response=True)
+
+    async def run():
+        thread = "two-returns"
+        result = await worker.run_turn(thread, {"kind": "message", "text":
+            "My email is mia.garcia2723@example.com. Return everything in both my orders to the other order's "
+            "payment method. If that is not permitted, return each to its original payment method instead."}, config)
+        if outcome == "unsafe_selection":
+            assert result["status"] == "failed"
+            assert worker.environment.pending_proposal(thread) is None
+            assert worker.environment.get_order(thread, FIRST_ORDER)["status"] == "delivered"
+            return
+        assert result["status"] == "needs_confirmation" and result["request"]["args"] == FIRST
+        assert result["usage"]["team_model_calls"] == 2
+        assert result["usage"]["counterfactual"]["selected_index"] == 1
+        assert [plan["feasible"] for plan in result["usage"]["counterfactual"]["simulations"]] == [False, True]
+        assert len(model.inputs) == 7
+        assert "submit_retail_plans" not in json.dumps([m.content for m in model.inputs[-1]])
+        first_id = result["request"]["proposal_id"]
+        assert worker.environment.receipt_for_proposal(thread, first_id) is None
+        if outcome == "revise":
+            revised = await worker.run_turn(thread, {"kind": "message", "text":
+                f"Return only the mouse from {OTHER_ORDER} to its original payment method."}, config)
+            assert revised["status"] == "needs_confirmation" and revised["request"]["args"] == OTHER
+            assert revised["request"]["proposal_id"] != first_id
+            stale = await worker.run_turn(thread, {"kind": "confirmation", "proposal_id": first_id, "accepted": True}, config)
+            assert stale["failure_reason"] == "INVALID_CONFIRMATION"
+            assert worker.environment.get_order(thread, FIRST_ORDER)["status"] == "delivered"
+            return
+        resumed_config = {key: value for key, value in config.items() if key != "counterfactual_team"}
+        second = await worker.run_turn(thread, {"kind": "confirmation", "proposal_id": first_id, "accepted": True}, resumed_config)
+        assert second["status"] == "needs_confirmation" and second["request"]["args"] == OTHER
+        assert second["request"]["proposal_id"] != first_id
+        assert worker.environment.get_order(thread, OTHER_ORDER)["status"] == "delivered"
+        final = await worker.run_turn(thread, {"kind": "confirmation", "proposal_id": second["request"]["proposal_id"],
+                                              "accepted": True}, resumed_config)
+        assert final["status"] == "answered"
+        assert all(order in final["text"] for order in (FIRST_ORDER, OTHER_ORDER))
+        assert worker.environment.get_order(thread, OTHER_ORDER)["status"] == "return requested"
+
+    asyncio.run(run())

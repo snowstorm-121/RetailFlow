@@ -60,9 +60,11 @@ async def smoke_model(config_path: Path) -> int:
     return 0 if passed >= 8 and two_step_ok else 1
 
 
-async def chat(thread_id: str, config_path: Path, message: str | None = None) -> int:
+async def chat(thread_id: str, config_path: Path, message: str | None = None, team: bool = False) -> int:
     """Run one supplied message or an interactive session through the retail runtime."""
     config = json.loads(config_path.read_text())
+    if team:
+        config["counterfactual_team"] = True
     os.environ["LANGSMITH_TRACING"] = "false"
     os.environ["LANGCHAIN_TRACING_V2"] = "false"
     next_text = message
@@ -122,6 +124,8 @@ async def chat(thread_id: str, config_path: Path, message: str | None = None) ->
 
 
 def main() -> int:
+    from retailflow.evaluation import VARIANTS
+
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     smoke = commands.add_parser("smoke-model")
@@ -134,9 +138,10 @@ def main() -> int:
     retail_chat.add_argument("--thread", required=True)
     retail_chat.add_argument("--config", type=Path, default=Path("configs/local.json"))
     retail_chat.add_argument("--message")
+    retail_chat.add_argument("--team", action="store_true", help="Enable planning and verification for conditional requests.")
     evaluation = commands.add_parser("evaluate")
     evaluation.add_argument("--split", required=True, choices=("dev", "test"))
-    evaluation.add_argument("--variant", required=True, choices=("B0", "B1", "B2"))
+    evaluation.add_argument("--variant", required=True, choices=tuple(VARIANTS))
     evaluation.add_argument("--config", type=Path, default=Path("configs/evaluation.json"))
     evaluation.add_argument("--output", type=Path)
     evaluation.add_argument("--limit", type=int)
@@ -153,7 +158,7 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["valid"] else 1
     if args.command == "chat":
-        return asyncio.run(chat(args.thread, args.config, args.message))
+        return asyncio.run(chat(args.thread, args.config, args.message, args.team))
     if args.command == "evaluate":
         from retailflow.evaluation import evaluate_batch
 

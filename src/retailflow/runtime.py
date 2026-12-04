@@ -77,14 +77,19 @@ class RetailRuntime:
 
     async def run_turn(self, thread_id: str, user_event: dict, config: dict) -> dict:
         from retailflow.observability import trace_turn
-        return await trace_turn(thread_id, user_event, config,
-                                lambda settings: self._run_turn(thread_id, user_event, settings))
+        async with self.environment.storage.turn_lock(thread_id):
+            return await trace_turn(thread_id, user_event, config,
+                                    lambda settings: self._run_turn(thread_id, user_event, settings))
 
     async def _run_turn(self, thread_id: str, user_event: dict, config: dict) -> dict:
         start = check_start = time.perf_counter()
         initial_state_ref = config.get("initial_state_ref") or f"retail-db@{hashlib.sha256(RETAIL_DB_PATH.read_bytes()).hexdigest()}"
         self.environment.create_session(thread_id, initial_state_ref)
         messages = self.load_messages(thread_id)
+        if user_event.get("kind") == "confirmation" and not config.get("counterfactual_team", False):
+            from retailflow.counterfactual import active_plan
+            if active_plan(messages, self.environment.load_session(thread_id)["user_id"]) is not None:
+                config = {**config, "counterfactual_team": True}
         before = self.environment.state_hash(thread_id)
         metrics = {"model_calls": 0, "tool_calls": 0, "protocol_errors": 0, "retries": 0, "model_seconds": 0.0,
                    "tool_seconds": 0.0, "state_check_seconds": time.perf_counter() - check_start,
@@ -137,13 +142,17 @@ class RetailRuntime:
                                                      "code": outcome["code"], "attempt": 1})
                 if outcome["ok"]:
                     confirmed_outcome = outcome
-                messages.append(HumanMessage(content="I explicitly confirm the displayed proposal."))
+                messages.append(HumanMessage(content="I explicitly confirm the displayed proposal.", additional_kwargs={
+                    "confirmed_proposal_id": outcome["proposal_id"],
+                } if config.get("counterfactual_team", False) and outcome.get("proposal_id") else {}))
                 action_name = receipt["name"] if receipt else pending["name"]
                 summary = {"name": action_name, "ok": outcome["ok"], "code": outcome["code"],
                            "order_id": pending["args"].get("order_id") if pending else outcome.get("data", {}).get("order_id")}
                 if isinstance(outcome.get("data"), dict):
                     summary["status"] = outcome["data"].get("status")
                     order = outcome["data"]
+                    if config.get("counterfactual_team", False) and "proposal_id" in outcome:
+                        summary["proposal_id"] = outcome["proposal_id"]
                     if action_name in {"modify_pending_order_address", "modify_user_address",
                                        "return_delivered_order_items", "modify_pending_order_items"}:
                         summary["user_id"] = order.get("user_id")

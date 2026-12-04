@@ -213,8 +213,12 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
     from retailflow.cancel_goals import GOAL_TOOL, GOAL_PROMPT, validate_goal, goal_progress
     from retailflow.cancel_goals import GOAL_REFERENCE_TOOL, GOAL_REFERENCE_PROMPT, goal_reference_input, resolve_goal_references
     from retailflow.receipts import confirmed_returns
+    from retailflow.counterfactual import (CONDITIONAL, PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL,
+                                           TEAM_ACTIONS, active_plan, candidate_plans, live_evidence,
+                                           parse_native_payload, simulate_plans)
 
     config = config or {}
+    team_enabled = config.get("counterfactual_team", False)
     metrics.setdefault("dialogue_repairs", 0)
     metrics.setdefault("receipt_reviews", 0)
     proposal_repair_active = False
@@ -233,6 +237,72 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         start = next((i for i in range(len(messages) - 1, -1, -1)
                       if messages[i].additional_kwargs.get("request_start")), 0)
         return messages[start:]
+
+    async def review_counterfactual(state: RetailState, runtime: Runtime[Context]):
+        held = state["messages"][-1].tool_calls[0]
+        session = environment.load_session(thread_id)
+        evidence = live_evidence(active_request(state["messages"]), session["user_id"])
+        verified = {order["order_id"] for order in evidence["verified_orders"]}
+        report = {"executor_draft": {key: held[key] for key in ("name", "args")}, "roles": []}
+        metrics["counterfactual"] = report
+        available_calls = min(max_model_calls, config.get("episode_calls_remaining", max_model_calls))
+
+        async def role_call(role, prompt, payload, tool, key):
+            messages = [SystemMessage(content=prompt), HumanMessage(content=json.dumps(payload, ensure_ascii=False))]
+            input_tokens = (len(json.dumps(messages_to_dict(messages), ensure_ascii=False)) + len(json.dumps(tool))) // 4
+            context_limit = int(runtime.context.num_ctx) - int(runtime.context.num_predict)
+            budget = min(context_limit, int(config.get("context_budget_tokens", context_limit)))
+            blocked = "context_budget" if input_tokens + 128 > budget else before_model() if before_model else None
+            if blocked:
+                report["budget_failure"] = blocked
+                report["roles"].append({"role": role, "outcome": blocked})
+                return None
+            metrics["model_calls"] += 1
+            metrics["team_model_calls"] = metrics.get("team_model_calls", 0) + 1
+            start = time.perf_counter()
+            try:
+                response = await model_factory(runtime.context).bind_tools([tool]).ainvoke(messages, stream=False)
+            finally:
+                metrics["model_seconds"] += time.perf_counter() - start
+            report["roles"].append({"role": role, "input": messages_to_dict(messages),
+                                    "tool": tool["function"]["name"], "response": messages_to_dict([response])[0]})
+            if usage := response.usage_metadata:
+                for name in ("input_tokens", "output_tokens"):
+                    metrics[name] = (metrics[name] or 0) + usage.get(name, 0)
+                if usage.get("input_tokens", 0) > context_limit:
+                    report["budget_failure"] = "actual_context_limit"
+                    return None
+            return parse_native_payload(response, tool, key)
+
+        selected = None
+        reason = "counterfactual_budget"
+        if state["model_calls"] + 2 < available_calls:
+            evidence["executor_draft"] = report["executor_draft"]
+            plans = candidate_plans(await role_call("planner", PLAN_PROMPT, evidence, PLAN_TOOL, "plans"))
+            reason = "counterfactual_no_valid_plans"
+            if plans:
+                simulations = simulate_plans(session, verified, plans, evidence["verified_catalog"])
+                report.update(plans=plans, simulations=simulations)
+                review = {"customer_messages": evidence["customer_messages"], "confirmed_outcomes": evidence["confirmed_outcomes"],
+                          "verified_orders": evidence["verified_orders"], "plans": plans, "simulations": simulations}
+                decision = await role_call("verifier", REVIEW_PROMPT, review, REVIEW_TOOL, "index")
+                report["reviewer_index"] = decision
+                reason = "counterfactual_no_approved_plan"
+                if type(decision) is int and 0 <= decision < len(plans) and simulations[decision]["feasible"]:
+                    report["selected_index"] = decision
+                    selected = {"user_id": session["user_id"], "actions": plans[decision]}
+        reason = report.get("budget_failure", reason)
+        feedback = ToolMessage(
+            name=held["name"], tool_call_id=held["id"], status="error",
+            content=json.dumps({"ok": False, "code": "COUNTERFACTUAL_REVIEWED" if selected else reason,
+                                "message": "This draft did not stage a proposal. Use only the reviewed next step."}),
+            additional_kwargs={"counterfactual_plan": selected} if selected else {},
+        )
+        persist(state, [feedback])
+        status = ("repairing" if selected else "budget_exceeded"
+                  if report.get("budget_failure") or reason == "counterfactual_budget" else "failed")
+        return {"messages": [feedback], "model_calls": state["model_calls"] + metrics.get("team_model_calls", 0),
+                "status": status, "failure_reason": None if selected else reason}
 
     def request_text(messages):
         return advisory_opening([m.content for m in messages
@@ -296,6 +366,8 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         prompt = runtime.context.system_prompt.format(system_time=datetime.now(tz=UTC).isoformat())
         session = environment.load_session(thread_id)
         active_messages = active_request(state["messages"])
+        reviewed_plan = active_plan(active_messages, session["user_id"]) if team_enabled else None
+        reviewed_next = (reviewed_plan["remaining"] or [None])[0] if reviewed_plan else None
         opening = request_text(active_messages)
         reinstatement = reinstatement_request(active_messages)
         if reinstatement and session["user_id"]:
@@ -356,8 +428,8 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                          "Ask only for identity if necessary; the application records the local handoff after verification.")
             prompt += "\n" + next_step
         cancel_steps, remaining_question = (item_cancel_fallbacks(opening, session["business"], session["user_id"])
-                                            if goal_state is None else ([], ""))
-        cross_product = None if goal_state is not None or cancel_steps else cross_product_cancel_target(
+                                            if goal_state is None and reviewed_plan is None else ([], ""))
+        cross_product = None if goal_state is not None or cancel_steps or reviewed_plan is not None else cross_product_cancel_target(
             opening, session["business"], session["user_id"])
         if cross_product:
             cancel_steps = [{"order_id": cross_product, "reason": None,
@@ -646,6 +718,10 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             offered = [tool for tool in offered if tool["function"]["name"] == "get_user_details"]
         if planning:
             offered = [GOAL_REFERENCE_TOOL if config.get("cancel_goal_references", False) else GOAL_TOOL]
+        if reviewed_plan is not None:
+            write_name = reviewed_next["name"] if reviewed_next else None
+            offered = [tool for tool in offered if tool["function"]["name"] not in WRITE_TOOLS
+                       or tool["function"]["name"] == write_name]
         model = model_factory(runtime.context).bind_tools(offered)
         isolated_repair = config.get("isolated_information_repair", False)
         if information_repair and (session.get("user_id") or isolated_repair):
@@ -738,6 +814,13 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             model_messages = [SystemMessage(content=prompt), *visible]
             offered = []
             model = model_factory(runtime.context).bind_tools(offered)
+        if reviewed_next:
+            plan_instruction = ("The planner and verifier simulated the remaining plan. No remaining write is confirmed. "
+                                "Make a native call for this exact next proposal. Avoid asking the customer for IDs already provided. "
+                                "It still requires explicit application confirmation. Reviewed next action: "
+                                + json.dumps(reviewed_next, ensure_ascii=False))
+            model_messages[0] = SystemMessage(content=model_messages[0].content + "\n" + plan_instruction)
+            budget -= len(plan_instruction) // 4 + 1
         if len(json.dumps(messages_to_dict(visible), ensure_ascii=False)) // 4 + 1 > budget:
             return {"status": "budget_exceeded", "failure_reason": "context_budget"}
         if before_model:
@@ -909,7 +992,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                 kind = "proposal" if missing_tool in WRITE_TOOLS else "tool_binding"
             receipts = [json.loads(message.content.removeprefix("Application outcome: ")) for message in outcomes
                         if message.additional_kwargs.get("committed_tool")]
-            if (kind in {None, "proposal"} and account_copy_retry_draft_id
+            if (kind in {None, "proposal"} and account_copy_retry_draft_id and reviewed_plan is None
                     and (repair == "focused_prose" or copy_read) and goal_state is None
                     and remaining_copy_step and remaining_copy_step["tool"] == "modify_user_address"
                     and destination["address"] == copy["address"]
@@ -967,6 +1050,9 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                 })
                 persist(state, [response, feedback])
                 return {"messages": [response, feedback], "model_calls": state["model_calls"] + 1, "status": "repairing"}
+            if reviewed_next:
+                return {"messages": [response], "model_calls": state["model_calls"] + 1,
+                        "status": "failed", "failure_reason": "counterfactual_step_unstaged"}
             if continue_return:
                 return {"messages": [response], "model_calls": state["model_calls"] + 1,
                         "status": "failed", "failure_reason": "return_continuation_incomplete"}
@@ -1043,6 +1129,16 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             return {"messages": messages}
         call = calls[0]
         name, args = call["name"], call["args"]
+        if team_enabled and name in WRITE_TOOLS:
+            current = active_plan(active_request(state["messages"]), environment.load_session(thread_id)["user_id"])
+            if current is not None and (not current["remaining"] or current["remaining"][0] != {"name": name, "args": args}):
+                code = "COUNTERFACTUAL_SCOPE_MISMATCH"
+                result = {"ok": False, "code": code, "message": "Only the exact next reviewed action may stage a proposal."}
+                metrics["tool_calls"] += 1
+                metrics["tool_attempts"].append({"tool_call_id": call["id"], "name": name, "args": args, "code": code, "attempt": 1})
+                message = ToolMessage(content=json.dumps(result), name=name, tool_call_id=call["id"], status="error")
+                persist(state, [message])
+                return {"messages": [message]}
         reinstatement = reinstatement_request(active_request(state["messages"]))
         start = time.perf_counter()
         retries = 0
@@ -1361,6 +1457,20 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
     def after_model(state: RetailState):
         if state["status"] == "repairing":
             return "model"
+        if team_enabled and state["status"] == "running":
+            calls = state["messages"][-1].tool_calls
+            if len(calls) == 1 and calls[0]["name"] in TEAM_ACTIONS | {"transfer_to_human_agents"}:
+                active = active_request(state["messages"])
+                customer = "\n".join(message.content for message in active
+                                     if isinstance(message, HumanMessage) and isinstance(message.content, str))
+                handoff = calls[0]["name"] == "transfer_to_human_agents"
+                if CONDITIONAL.search(customer) and (not handoff or (
+                        re.search(r"\b(?:return|exchange|cancel)\b", customer, re.I)
+                        and not re.search(r"\b(?:human|representative|supervisor)\b", customer, re.I))):
+                    session = environment.load_session(thread_id)
+                    if (session["user_id"] and active_plan(active, session["user_id"]) is None
+                            and (not handoff or live_evidence(active, session["user_id"])["verified_orders"])):
+                        return "counterfactual"
         return "tools" if state["status"] == "running" else "__end__"
 
     def after_tools(state: RetailState):
@@ -1369,7 +1479,9 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
     retail = StateGraph(RetailState, context_schema=Context)
     retail.add_node("model", retail_model)
     retail.add_node("tools", retail_tools)
+    retail.add_node("counterfactual", review_counterfactual)
     retail.add_edge("__start__", "model")
     retail.add_conditional_edges("model", after_model)
     retail.add_conditional_edges("tools", after_tools)
+    retail.add_conditional_edges("counterfactual", lambda state: "model" if state["status"] == "repairing" else "__end__")
     return retail.compile(name="RetailFlow Agent")

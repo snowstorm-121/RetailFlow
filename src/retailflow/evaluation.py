@@ -28,7 +28,8 @@ from retailflow.user_script import ScriptedUser, user_view
 
 VARIANTS = {"B0": {"structured_context": False, "max_retry_per_call": 0},
             "B1": {"structured_context": False, "max_retry_per_call": 1},
-            "B2": {"structured_context": True, "max_retry_per_call": 1}}
+            "B2": {"structured_context": True, "max_retry_per_call": 1},
+            "M1": {"structured_context": True, "max_retry_per_call": 1, "counterfactual_team": True}}
 TERMINAL = {"answered", "refused", "handed_off"}
 
 
@@ -188,7 +189,8 @@ async def evaluate_episode(task: dict, variant: str, config: dict) -> dict:
     plan = config.get("fault_overrides", {}).get(task["task_id"], task.get("fault_plan", {}))
     if "runtime" not in config:
         worker.environment = FaultEnvironment(worker.environment.store_path, plan)
-    execution = {**config.get("execution", {}), **VARIANTS[variant], "initial_state_ref": task["initial_state_ref"]}
+    execution = {**config.get("execution", {}), "counterfactual_team": False, **VARIANTS[variant],
+                 "initial_state_ref": task["initial_state_ref"]}
     if task["task_id"] in config.get("preserve_return_answers", []):
         execution["return_receipt_response"] = False
     worker.environment.create_session(thread, task["initial_state_ref"])
@@ -198,7 +200,8 @@ async def evaluate_episode(task: dict, variant: str, config: dict) -> dict:
                         config.get("user_consent", {}).get(task["task_id"], {}))
     event = {"kind": "message", "text": task["initial_user_message"]}
     events, traces, accepted, followup, errors = [], [], {}, None, []
-    usage = {key: 0 for key in ("model_calls", "tool_calls", "retries", "dialogue_repairs", "input_tokens", "output_tokens")}
+    usage = {key: 0 for key in ("model_calls", "tool_calls", "retries", "dialogue_repairs", "input_tokens", "output_tokens",
+                               "team_model_calls")}
     missing_tokens = False
     status, reason = "failed", None
     observed = _memory()
@@ -284,6 +287,7 @@ async def evaluate_episode(task: dict, variant: str, config: dict) -> dict:
 
 def build_manifest(config_path: Path, config: dict) -> dict:
     from react_agent.tools import RETAIL_TOOLS
+    from retailflow.counterfactual import PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL
 
     execution = config["execution"]
     if execution["base_url"] != "http://127.0.0.1:11434":
@@ -302,6 +306,8 @@ def build_manifest(config_path: Path, config: dict) -> dict:
                 "dependencies": {distribution.metadata["Name"]: distribution.version for distribution in importlib.metadata.distributions()},
                 "prompt_sha256": hashlib.sha256(RETAIL_PROMPT.encode()).hexdigest(),
                 "tool_schema_sha256": hashlib.sha256(json.dumps(RETAIL_TOOLS, sort_keys=True).encode()).hexdigest(),
+                "team_protocol_sha256": hashlib.sha256(json.dumps([PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL],
+                                                                  sort_keys=True).encode()).hexdigest(),
                 "file_hashes": {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}}
     manifest["manifest_sha256"] = hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return manifest
