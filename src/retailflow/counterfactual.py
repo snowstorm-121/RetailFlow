@@ -181,6 +181,32 @@ def live_evidence(messages, user_id):
             "verified_catalog": list(products.values()), "confirmed_outcomes": outcomes}
 
 
+def unread_exchange_product(evidence):
+    """Find the catalog key for an explicitly named item in an authenticated order read."""
+    customer = "\n".join(text for text in evidence["customer_messages"] if isinstance(text, str))
+    if re.search(r"\b(?:do not|don['’]t|never|no longer)\b[^.!?;\n]*\bexchange\b"
+                 r"|\b(?:never mind|forget that|changed my mind)\b", customer, re.I):
+        return None
+    mentions = re.findall(r"(?:^|[.!?;]\s+|\band\s+)(?:in (?:order )?(#W\d+),\s+)?(?:please )?"
+                          r"exchange\s+([^.!?;\n]+?)\s+(?:for|to|with)\b", customer, re.I | re.M)
+    if len(mentions) != 1:
+        return None
+    prefix, mention = mentions[0]
+    refs = set(re.findall(r"#W\d+", f"{prefix} {mention}".upper()))
+    if len(refs) > 1 or refs != set(re.findall(r"#W\d+", customer.upper())):
+        return None
+    products = {item["product_id"] for order in evidence["verified_orders"] if order["status"] == "delivered"
+                and (not refs or order["order_id"] in refs)
+                for item in order["items"]
+                if re.search(r"(?<!\w)" + re.escape(item["name"].replace("-", " ")) + r"(?!\w)",
+                             mention.replace("-", " "), re.I)}
+    if len(products) == 1:
+        product_id = products.pop()
+        if not any(product["product_id"] == product_id for product in evidence["verified_catalog"]):
+            return product_id
+    return None
+
+
 def active_plan(messages, user_id):
     """Advance a plan only from application receipts following its actual proposals."""
     for index in range(len(messages) - 1, -1, -1):

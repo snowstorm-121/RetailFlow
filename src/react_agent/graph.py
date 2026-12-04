@@ -215,7 +215,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
     from retailflow.receipts import confirmed_returns
     from retailflow.counterfactual import (PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL,
                                            STAGE_TOOL, STAGE_TOOL_NAME, TEAM_ACTIONS, active_plan, candidate_plans, live_evidence,
-                                           needs_plan_comparison, parse_native_payload, simulate_plans)
+                                           needs_plan_comparison, parse_native_payload, simulate_plans, unread_exchange_product)
 
     config = config or {}
     team_enabled = config.get("counterfactual_team", False)
@@ -282,6 +282,17 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         selected = None
         reason = "counterfactual_budget"
         if state["model_calls"] + 2 < available_calls:
+            if product_id := unread_exchange_product(evidence):
+                arguments = {"product_id": product_id}
+                start = time.perf_counter()
+                lookup = environment.dispatch_tool(thread_id, "get_product_details", arguments)
+                metrics["tool_seconds"] += time.perf_counter() - start
+                metrics["tool_calls"] += 1
+                metrics["tool_attempts"].append({"name": "get_product_details", "args": arguments, "code": lookup["code"],
+                                                 "message": lookup.get("message"), "attempt": 1, "origin": "application"})
+                report["catalog_lookup"] = {"product_id": product_id, "code": lookup["code"]}
+                if lookup["ok"]:
+                    evidence["verified_catalog"].append({key: lookup["data"][key] for key in ("product_id", "name", "variants")})
             evidence["executor_draft"] = report["executor_draft"]
             submission = await role_call("planner", PLAN_PROMPT, evidence, PLAN_TOOL)
             plans, errors = candidate_plans(submission)

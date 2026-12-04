@@ -72,6 +72,49 @@ def test_replayed_confirmed_fallback_uses_original_receipt(tmp_path):
     asyncio.run(run())
 
 
+def test_mixed_prose_review_reads_catalog_for_named_exchange_item(tmp_path):
+    order_id = "#W7181492"
+    exchange = {"order_id": order_id, "item_ids": ["8118291112"], "new_item_ids": ["8277474082"],
+                "payment_method_id": "paypal_3024827"}
+    worker, model, config = runtime(tmp_path, [
+        call("find_user_id_by_email", {"email": "isabella.johansson9391@example.com"}, "identity"),
+        call("get_order_details", {"order_id": order_id}, "details"),
+        AIMessage(content="Please confirm whether you would like to proceed with the exchange."),
+        call("submit_retail_plans", {"primary": [{"name": "exchange_delivered_order_items", **exchange}],
+                                      "fallback": []}, "plans"),
+        call("choose_retail_plan", {"index": 0}, "review"),
+        call("stage_reviewed_action", {}, "stage"),
+    ], max_model_calls_per_turn=9, counterfactual_team=True)
+    result = asyncio.run(worker.run_turn("exchange-and-return", {"kind": "message", "text":
+        "My email is isabella.johansson9391@example.com. Return my garden hose and exchange my hiking boots for "
+        "the same specs except waterproof. If the order permits only one operation, I prefer the exchange."}, config))
+    assert result["status"] == "needs_confirmation" and result["request"]["args"] == exchange
+    evidence = json.loads(model.inputs[3][-1].content)
+    assert len(evidence["verified_catalog"]) == 1
+    assert "8277474082" in evidence["verified_catalog"][0]["variants"]
+    assert sum(a["name"] == "get_product_details" and a.get("origin") == "application"
+               for a in result["usage"]["tool_attempts"]) == 1
+    assert worker.environment.get_order("exchange-and-return", order_id)["status"] == "delivered"
+
+
+@pytest.mark.parametrize(("request_text", "status"), [
+    ("Do not exchange my hiking boots for waterproof ones.", "delivered"),
+    ("Please don't ever exchange my hiking boots for waterproof ones.", "delivered"),
+    ("Exchange my hiking boots for waterproof ones.\nI no longer want to exchange my hiking boots.", "delivered"),
+    ("Exchange my hiking boots in #W999 for waterproof ones.", "delivered"),
+    ("In #W999, exchange my hiking boots for waterproof ones.", "delivered"),
+    ("Exchange my hiking boots for waterproof ones and exchange my tablet for a bigger one.", "delivered"),
+    ("Exchange my hiking boots for waterproof ones.", "pending"),
+])
+def test_catalog_prefetch_abstains_when_exchange_target_is_unresolved(request_text, status):
+    from retailflow.counterfactual import unread_exchange_product
+
+    order = {"order_id": "#W123", "status": status,
+             "items": [{"name": "Hiking Boots", "product_id": "boots"}, {"name": "Tablet", "product_id": "tablet"}]}
+    assert unread_exchange_product({"customer_messages": [request_text], "verified_orders": [order],
+                                    "verified_catalog": []}) is None
+
+
 def test_stage_trigger_without_reviewed_plan_cannot_propose(tmp_path):
     worker, _, config = runtime(tmp_path, [
         call("find_user_id_by_email", {"email": "mia.garcia2723@example.com"}, "identity"),
