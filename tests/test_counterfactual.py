@@ -110,7 +110,9 @@ def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
         assert result["usage"]["counterfactual"]["selected_index"] == 1
         assert [plan["feasible"] for plan in result["usage"]["counterfactual"]["simulations"]] == [False, True]
         assert len(model.inputs) == 7
-        assert "submit_retail_plans" not in json.dumps([m.content for m in model.inputs[-1]])
+        assert len(model.inputs[-1]) == 2
+        assert json.loads(model.inputs[-1][-1].content) == {"reviewed_action": action(FIRST)}
+        assert [bound["function"]["name"] for bound in model.bound_tools] == [RETURN]
         first_id = result["request"]["proposal_id"]
         assert worker.environment.receipt_for_proposal(thread, first_id) is None
         if outcome == "revise":

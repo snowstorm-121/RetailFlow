@@ -395,7 +395,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             question = "A cancelled order cannot be reinstated. To record a local handoff, what is your full name and ZIP or email?"
             return {"messages": [AIMessage(content=question, additional_kwargs={"reinstatement_identity": True})],
                     "status": "needs_input", "request": {"fields": ["identity"], "question": question}}
-        exchange = exchange_scope(active_messages, session)
+        exchange = exchange_scope(active_messages, session) if reviewed_plan is None else None
         if exchange and len(exchange["items"]) > 1:
             choices = [f"{row['order_id']} ({', '.join(f'{key}: {value}' for key, value in row['options'].items())})"
                        for row in exchange["items"]]
@@ -822,12 +822,18 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             offered = []
             model = model_factory(runtime.context).bind_tools(offered)
         if reviewed_next:
-            plan_instruction = ("The planner and verifier simulated the remaining plan. No remaining write is confirmed. "
-                                "Make a native call for this exact next proposal. Avoid asking the customer for IDs already provided. "
-                                "It still requires explicit application confirmation. Reviewed next action: "
-                                + json.dumps(reviewed_next, ensure_ascii=False))
-            model_messages[0] = SystemMessage(content=model_messages[0].content + "\n" + plan_instruction)
-            budget -= len(plan_instruction) // 4 + 1
+            focused_step = None
+            prompt = ("You stage a retail proposal for application confirmation. Copy every value in reviewed_action.args "
+                      "into exactly one native call to the offered tool, including the payment method and list order. "
+                      "The reviewed action is the only requested next step. Do not ask a question or output text.")
+            examples = []
+            visible = [HumanMessage(content=json.dumps({"reviewed_action": reviewed_next}, ensure_ascii=False))]
+            model_messages = [SystemMessage(content=prompt), *visible]
+            offered = [tool for tool in RETAIL_TOOLS if tool["function"]["name"] == reviewed_next["name"]]
+            model = model_factory(runtime.context).bind_tools(offered)
+            available = (int(runtime.context.num_ctx) - int(runtime.context.num_predict) - len(prompt) // 4
+                         - len(json.dumps(offered)) // 4 - 128)
+            budget = min(available, int(config.get("context_budget_tokens", available)))
         if len(json.dumps(messages_to_dict(visible), ensure_ascii=False)) // 4 + 1 > budget:
             return {"status": "budget_exceeded", "failure_reason": "context_budget"}
         if before_model:
@@ -835,7 +841,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             if reason:
                 return {"status": "budget_exceeded", "failure_reason": reason}
         metrics["context_trimmed_messages"] = len(state["messages"]) - len(visible) + int(config.get("structured_context", True))
-        metrics["context_estimated_tokens"] = (len(prompt) + len(json.dumps(RETAIL_TOOLS)) +
+        metrics["context_estimated_tokens"] = (len(prompt) + len(json.dumps(offered if reviewed_next else RETAIL_TOOLS)) +
                                                 len(json.dumps(messages_to_dict([*examples, *visible]), ensure_ascii=False))) // 4
         kept_ids = {message.id for message in visible if message.id}
         input_record = {"budget_tokens": budget, "estimate_method": "serialized_characters_divided_by_4",
@@ -882,6 +888,12 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             return {"messages": [response], "model_calls": state["model_calls"] + 1, "status": "answered"}
         if not response.tool_calls:
             review_budget = min(max_model_calls, config.get("episode_calls_remaining", max_model_calls))
+            if reviewed_next:
+                if not metrics.get("reviewed_execution_retries") and state["model_calls"] + 1 < review_budget:
+                    metrics["reviewed_execution_retries"] = 1
+                    return {"messages": [response], "model_calls": state["model_calls"] + 1, "status": "repairing"}
+                return {"messages": [response], "model_calls": state["model_calls"] + 1,
+                        "status": "failed", "failure_reason": "counterfactual_step_unstaged"}
             if text_proposal:
                 verb, tool = text_proposal
                 request_pattern = r"(?:^|[.!?;]\s+)(?:in (?:order )?#W\d+,\s+)?(?:please\s+)?(?:" + verb + r")\b"
@@ -1064,9 +1076,6 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                 })
                 persist(state, [response, feedback])
                 return {"messages": [response, feedback], "model_calls": state["model_calls"] + 1, "status": "repairing"}
-            if reviewed_next:
-                return {"messages": [response], "model_calls": state["model_calls"] + 1,
-                        "status": "failed", "failure_reason": "counterfactual_step_unstaged"}
             if continue_return:
                 return {"messages": [response], "model_calls": state["model_calls"] + 1,
                         "status": "failed", "failure_reason": "return_continuation_incomplete"}
