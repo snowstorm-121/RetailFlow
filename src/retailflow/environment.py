@@ -137,6 +137,12 @@ class RetailEnvironment:
         """Preview a cancellation without executing a pending write."""
         return self._dispatch_tool(thread_id, "cancel_pending_order", args, proposal_only=True)
 
+    def stage_reviewed_action(self, thread_id: str, name: str, args: dict) -> dict:
+        """Create a proposal from an application-approved recipe."""
+        if name not in WRITE_TOOLS:
+            return _result("INVALID_ARGUMENT", "A reviewed proposal must be a retail write action.")
+        return self._dispatch_tool(thread_id, name, args, proposal_only=True)
+
     def dispatch_tool(self, thread_id: str, name: str, args: dict) -> dict:
         return self._dispatch_tool(thread_id, name, args)
 

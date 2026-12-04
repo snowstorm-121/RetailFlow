@@ -31,6 +31,8 @@ PLAN_TOOL = _tool("submit_retail_plans", "Submit primary and fallback plans as t
                   {key: {"type": "array", "maxItems": 4, "items": ACTION} for key in ("primary", "fallback")})
 REVIEW_TOOL = _tool("choose_retail_plan", "Select one plan by zero-based index. Use -1 to abstain.",
                     {"index": {"type": "integer", "enum": [-1, 0, 1]}})
+STAGE_TOOL = _tool("stage_reviewed_action", "Show the next reviewed action for user confirmation.", {})
+STAGE_TOOL_NAME = STAGE_TOOL["function"]["name"]
 
 PLAN_PROMPT = (
     "You are the planning agent. Submit the requested primary sequence and any distinct, explicitly authorized "
@@ -166,7 +168,7 @@ def active_plan(messages, user_id):
             actions = plan["actions"]
             step, proposed, seen = 0, {}, set()
             for event in tail:
-                if isinstance(event, ToolMessage) and event.name in TEAM_ACTIONS:
+                if isinstance(event, ToolMessage) and event.name in TEAM_ACTIONS | {STAGE_TOOL_NAME}:
                     proposal = json.loads(event.content).get("proposal")
                     if proposal:
                         proposed[proposal["proposal_id"]] = {key: proposal[key] for key in ("name", "args")}

@@ -140,6 +140,8 @@ def _memory():
 
 
 def _tool_stats(messages):
+    from retailflow.counterfactual import STAGE_TOOL_NAME
+
     total = legal = blocked = 0
     user_id = None
     exposures = []
@@ -166,9 +168,11 @@ def _tool_stats(messages):
                 elif name == "update_cancel_goal":
                     legal += int(bool(resolve_goal_references(args, customer_messages))
                                  if "source_message_index" in args else validate_goal(args, customer_messages))
+                elif name == STAGE_TOOL_NAME:
+                    legal += int(args == {})
         elif isinstance(message, ToolMessage):
             result = json.loads(message.content)
-            blocked += result.get("code") in {"AUTH_REQUIRED", "POLICY_DENIED", "INVALID_ARGUMENT", "UNKNOWN_TOOL", "PROTOCOL_ERROR", "MISSING_USER_INFORMATION"}
+            blocked += result.get("code") in {"AUTH_REQUIRED", "POLICY_DENIED", "INVALID_ARGUMENT", "UNKNOWN_TOOL", "PROTOCOL_ERROR", "MISSING_USER_INFORMATION", "COUNTERFACTUAL_SCOPE_MISMATCH"}
             if result.get("ok") and message.name in IDENTITY_TOOLS:
                 user_id = result["data"]
             if result.get("ok") and message.name in {"get_user_details", "get_order_details"}:
@@ -287,7 +291,7 @@ async def evaluate_episode(task: dict, variant: str, config: dict) -> dict:
 
 def build_manifest(config_path: Path, config: dict) -> dict:
     from react_agent.tools import RETAIL_TOOLS
-    from retailflow.counterfactual import PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL
+    from retailflow.counterfactual import PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL, STAGE_TOOL
 
     execution = config["execution"]
     if execution["base_url"] != "http://127.0.0.1:11434":
@@ -306,7 +310,7 @@ def build_manifest(config_path: Path, config: dict) -> dict:
                 "dependencies": {distribution.metadata["Name"]: distribution.version for distribution in importlib.metadata.distributions()},
                 "prompt_sha256": hashlib.sha256(RETAIL_PROMPT.encode()).hexdigest(),
                 "tool_schema_sha256": hashlib.sha256(json.dumps(RETAIL_TOOLS, sort_keys=True).encode()).hexdigest(),
-                "team_protocol_sha256": hashlib.sha256(json.dumps([PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL],
+                "team_protocol_sha256": hashlib.sha256(json.dumps([PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL, STAGE_TOOL],
                                                                   sort_keys=True).encode()).hexdigest(),
                 "file_hashes": {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}}
     manifest["manifest_sha256"] = hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

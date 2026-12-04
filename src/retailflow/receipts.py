@@ -24,9 +24,10 @@ def confirmed_returns(active, user_id):
     proposals, receipts = set(), {}
     name = "return_delivered_order_items"
     for message in active:
-        if isinstance(message, ToolMessage) and message.name == name:
+        if isinstance(message, ToolMessage) and message.name in {name, "stage_reviewed_action"}:
             result = json.loads(message.content)
-            if result.get("code") == "CONFIRMATION_REQUIRED":
+            if (result.get("code") == "CONFIRMATION_REQUIRED"
+                    and (message.name == name or result.get("proposal", {}).get("name") == name)):
                 proposals.add(result["proposal_id"])
         if message.additional_kwargs.get("committed_tool") == name:
             receipt = json.loads(message.content.removeprefix("Application outcome: "))

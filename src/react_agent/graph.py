@@ -214,7 +214,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
     from retailflow.cancel_goals import GOAL_REFERENCE_TOOL, GOAL_REFERENCE_PROMPT, goal_reference_input, resolve_goal_references
     from retailflow.receipts import confirmed_returns
     from retailflow.counterfactual import (CONDITIONAL, PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL,
-                                           TEAM_ACTIONS, active_plan, candidate_plans, live_evidence,
+                                           STAGE_TOOL, STAGE_TOOL_NAME, TEAM_ACTIONS, active_plan, candidate_plans, live_evidence,
                                            parse_native_payload, simulate_plans)
 
     config = config or {}
@@ -823,13 +823,13 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             model = model_factory(runtime.context).bind_tools(offered)
         if reviewed_next:
             focused_step = None
-            prompt = ("You stage a retail proposal for application confirmation. Copy every value in reviewed_action.args "
-                      "into exactly one native call to the offered tool, including the payment method and list order. "
-                      "The reviewed action is the only requested next step. Do not ask a question or output text.")
+            prompt = ("The next retail action was reviewed. Call stage_reviewed_action with no arguments exactly once. "
+                      "The application will display the action for user confirmation. Do not output text.")
             examples = []
-            visible = [HumanMessage(content=json.dumps({"reviewed_action": reviewed_next}, ensure_ascii=False))]
+            visible = [HumanMessage(content=json.dumps({"operation": reviewed_next["name"],
+                                                        "order_id": reviewed_next["args"]["order_id"]}))]
             model_messages = [SystemMessage(content=prompt), *visible]
-            offered = [tool for tool in RETAIL_TOOLS if tool["function"]["name"] == reviewed_next["name"]]
+            offered = [STAGE_TOOL]
             model = model_factory(runtime.context).bind_tools(offered)
             available = (int(runtime.context.num_ctx) - int(runtime.context.num_predict) - len(prompt) // 4
                          - len(json.dumps(offered)) // 4 - 128)
@@ -1152,16 +1152,21 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             return {"messages": messages}
         call = calls[0]
         name, args = call["name"], call["args"]
-        if team_enabled and name in WRITE_TOOLS:
-            current = active_plan(active_request(state["messages"]), environment.load_session(thread_id)["user_id"])
-            if current is not None and (not current["remaining"] or current["remaining"][0] != {"name": name, "args": args}):
+        if (team_enabled and name in WRITE_TOOLS) or name == STAGE_TOOL_NAME:
+            current = (active_plan(active_request(state["messages"]), environment.load_session(thread_id)["user_id"])
+                       if team_enabled else None)
+            if name == STAGE_TOOL_NAME and current and current["remaining"] and not args and name in metrics["context_inputs"][-1]["tool_names"]:
+                name, args = current["remaining"][0]["name"], current["remaining"][0]["args"]
+            elif name == STAGE_TOOL_NAME or current is not None:
                 code = "COUNTERFACTUAL_SCOPE_MISMATCH"
-                result = {"ok": False, "code": code, "message": "Only the exact next reviewed action may stage a proposal."}
+                result = {"ok": False, "code": code, "message": "An active reviewed proposal requires the offered tool with no arguments."}
                 metrics["tool_calls"] += 1
                 metrics["tool_attempts"].append({"tool_call_id": call["id"], "name": name, "args": args, "code": code, "attempt": 1})
                 message = ToolMessage(content=json.dumps(result), name=name, tool_call_id=call["id"], status="error")
                 persist(state, [message])
                 return {"messages": [message]}
+        stage_reviewed = call["name"] == STAGE_TOOL_NAME
+        dispatch = environment.stage_reviewed_action if stage_reviewed else environment.dispatch_tool
         reinstatement = reinstatement_request(active_request(state["messages"]))
         start = time.perf_counter()
         retries = 0
@@ -1185,7 +1190,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             result = {"ok": False, "code": "INVALID_ARGUMENT",
                       "message": f"Read the current catalog for product {focused_step['product_id']} before proposing a change."}
             status, request = "running", None
-        elif name not in metrics["context_inputs"][-1]["tool_names"]:
+        elif not stage_reviewed and name not in metrics["context_inputs"][-1]["tool_names"]:
             result = {"ok": False, "code": "INVALID_ARGUMENT", "message": "This tool was not offered in the current model request."}
             status, request = "running", None
         elif name == "update_cancel_goal":
@@ -1319,7 +1324,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                                   "message": "The replacement does not match the requested adjacent size and options.",
                                   "data": scope}
                 if result is None:
-                    result = environment.dispatch_tool(thread_id, name, args)
+                    result = dispatch(thread_id, name, args)
             elif name in ADDRESS_TOOLS or name == "modify_pending_order_items":
                 active = active_request(state["messages"])
                 opening = request_text(active)
@@ -1372,11 +1377,12 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                                                        "available_option_hits": choices[:8]}}
                                     break
                 if result is None:
-                    result = environment.dispatch_tool(thread_id, name, args)
+                    result = dispatch(thread_id, name, args)
             else:
-                result = environment.dispatch_tool(thread_id, name, args)
+                result = dispatch(thread_id, name, args)
             metrics["tool_attempts"].append({"tool_call_id": call["id"], "name": name, "args": args,
                                              "code": result["code"], "message": result.get("message"), "attempt": 1,
+                                             **({"native_tool_name": STAGE_TOOL_NAME} if stage_reviewed else {}),
                                              **({"reused_read": True} if reused_read else {})})
             while (result["code"] == "TEMPORARY_FAILURE" and name not in WRITE_TOOLS
                    and retries < min(1, max(0, int(config.get("max_retry_per_call", 1))))):
@@ -1472,7 +1478,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             metadata["product_lookup_request_id"] = lookup_request_id
         if copy and status == "needs_confirmation" and name in ADDRESS_TOOLS:
             metadata.update(address_copy=copy, address_copy_user_id=session["user_id"])
-        message = ToolMessage(content=json.dumps(result, ensure_ascii=False), name=name, tool_call_id=call["id"],
+        message = ToolMessage(content=json.dumps(result, ensure_ascii=False), name=call["name"], tool_call_id=call["id"],
                               status="success" if result["ok"] else "error", additional_kwargs=metadata)
         persist(state, [message])
         return {"messages": [message], "status": status, "request": request}

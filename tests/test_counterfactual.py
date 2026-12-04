@@ -19,6 +19,18 @@ def action(args):
     return {"name": RETURN, "args": args}
 
 
+def test_stage_trigger_without_reviewed_plan_cannot_propose(tmp_path):
+    worker, _, config = runtime(tmp_path, [
+        call("find_user_id_by_email", {"email": "mia.garcia2723@example.com"}, "identity"),
+        call("stage_reviewed_action", {}, "unavailable-stage"),
+        AIMessage(content="There is no approved plan."),
+    ], counterfactual_team=True)
+    result = asyncio.run(worker.run_turn("unreviewed", {"kind": "message", "text":
+                         "My email is mia.garcia2723@example.com. Find my account."}, config))
+    assert result["usage"]["tool_attempts"][-1]["code"] == "COUNTERFACTUAL_SCOPE_MISMATCH"
+    assert worker.environment.pending_proposal("unreviewed") is None
+
+
 def test_store_serializes_same_thread_without_blocking_other_sessions(tmp_path):
     from retailflow.storage import Storage
 
@@ -89,9 +101,9 @@ def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
         call("submit_retail_plans", {"primary": [{"name": RETURN, **draft}],
                                       "fallback": [{"name": step["name"], **step["args"]} for step in fallback]}, "plans"),
         call("choose_retail_plan", {"index": 0 if outcome == "unsafe_selection" else 1}, "review"),
-        call(RETURN, FIRST, "stage-first"),
+        call("stage_reviewed_action", {}, "stage-first"),
         *([call("get_order_details", {"order_id": OTHER_ORDER}, "new-read")] if outcome == "revise" else []),
-        call(RETURN, OTHER, "stage-other"),
+        (call(RETURN, OTHER, "stage-other") if outcome == "revise" else call("stage_reviewed_action", {}, "stage-other")),
         AIMessage(content="The two return requests were recorded."),
     ], max_model_calls_per_turn=10, counterfactual_team=True, return_receipt_response=True)
 
@@ -111,8 +123,8 @@ def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
         assert [plan["feasible"] for plan in result["usage"]["counterfactual"]["simulations"]] == [False, True]
         assert len(model.inputs) == 7
         assert len(model.inputs[-1]) == 2
-        assert json.loads(model.inputs[-1][-1].content) == {"reviewed_action": action(FIRST)}
-        assert [bound["function"]["name"] for bound in model.bound_tools] == [RETURN]
+        assert json.loads(model.inputs[-1][-1].content) == {"operation": RETURN, "order_id": FIRST_ORDER}
+        assert [bound["function"]["name"] for bound in model.bound_tools] == ["stage_reviewed_action"]
         first_id = result["request"]["proposal_id"]
         assert worker.environment.receipt_for_proposal(thread, first_id) is None
         if outcome == "revise":
