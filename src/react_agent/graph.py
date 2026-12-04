@@ -248,7 +248,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         metrics["counterfactual"] = report
         available_calls = min(max_model_calls, config.get("episode_calls_remaining", max_model_calls))
 
-        async def role_call(role, prompt, payload, tool, key):
+        async def role_call(role, prompt, payload, tool):
             messages = [SystemMessage(content=prompt), HumanMessage(content=json.dumps(payload, ensure_ascii=False))]
             input_tokens = (len(json.dumps(messages_to_dict(messages), ensure_ascii=False)) + len(json.dumps(tool))) // 4
             context_limit = int(runtime.context.num_ctx) - int(runtime.context.num_predict)
@@ -273,20 +273,21 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                 if usage.get("input_tokens", 0) > context_limit:
                     report["budget_failure"] = "actual_context_limit"
                     return None
-            return parse_native_payload(response, tool, key)
+            return parse_native_payload(response, tool)
 
         selected = None
         reason = "counterfactual_budget"
         if state["model_calls"] + 2 < available_calls:
             evidence["executor_draft"] = report["executor_draft"]
-            plans = candidate_plans(await role_call("planner", PLAN_PROMPT, evidence, PLAN_TOOL, "plans"))
+            plans = candidate_plans(await role_call("planner", PLAN_PROMPT, evidence, PLAN_TOOL))
             reason = "counterfactual_no_valid_plans"
             if plans:
                 simulations = simulate_plans(session, verified, plans, evidence["verified_catalog"])
                 report.update(plans=plans, simulations=simulations)
                 review = {"customer_messages": evidence["customer_messages"], "confirmed_outcomes": evidence["confirmed_outcomes"],
                           "verified_orders": evidence["verified_orders"], "plans": plans, "simulations": simulations}
-                decision = await role_call("verifier", REVIEW_PROMPT, review, REVIEW_TOOL, "index")
+                verdict = await role_call("verifier", REVIEW_PROMPT, review, REVIEW_TOOL)
+                decision = verdict.get("index") if verdict else None
                 report["reviewer_index"] = decision
                 reason = "counterfactual_no_approved_plan"
                 if type(decision) is int and 0 <= decision < len(plans) and simulations[decision]["feasible"]:

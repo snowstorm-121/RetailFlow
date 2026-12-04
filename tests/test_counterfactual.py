@@ -86,7 +86,8 @@ def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
         (call("transfer_to_human_agents", {"summary": "Cannot refund to the other order's payment method."}, "draft")
          if outcome == "premature_handoff" else AIMessage(content="Please confirm if you would like to proceed with the return.")
          if outcome == "proposal_in_prose" else call(RETURN, draft, "draft")),
-        call("submit_retail_plans", {"plans": [[action(draft)], fallback]}, "plans"),
+        call("submit_retail_plans", {"primary": [{"name": RETURN, **draft}],
+                                      "fallback": [{"name": step["name"], **step["args"]} for step in fallback]}, "plans"),
         call("choose_retail_plan", {"index": 0 if outcome == "unsafe_selection" else 1}, "review"),
         call(RETURN, FIRST, "stage-first"),
         *([call("get_order_details", {"order_id": OTHER_ORDER}, "new-read")] if outcome == "revise" else []),

@@ -13,30 +13,34 @@ from retailflow.upstream.data_model import RetailDB
 TEAM_ACTIONS = {"cancel_pending_order", "return_delivered_order_items", "exchange_delivered_order_items"}
 CONDITIONAL = re.compile(r"\b(?:if|unless|otherwise|whichever|instead)\b", re.I)
 
+ITEM_IDS = {"type": "array", "items": {"type": "string"}, "minItems": 1}
 ACTION = {"type": "object", "properties": {"name": {"type": "string", "enum": sorted(TEAM_ACTIONS)},
-                                           "args": {"type": "object"}},
-          "required": ["name", "args"], "additionalProperties": False}
+                                           "order_id": {"type": "string"}, "item_ids": ITEM_IDS,
+                                           "new_item_ids": ITEM_IDS, "payment_method_id": {"type": "string"},
+                                           "reason": {"type": "string", "enum": ["ordered by mistake", "no longer needed"]}},
+          "required": ["name", "order_id"], "additionalProperties": False}
 
 
-def _tool(name, description, key, schema):
+def _tool(name, description, properties):
     return {"type": "function", "function": {"name": name, "description": description,
-            "parameters": {"type": "object", "properties": {key: schema}, "required": [key],
+            "parameters": {"type": "object", "properties": properties, "required": list(properties),
                            "additionalProperties": False}}}
 
 
-PLAN_TOOL = _tool("submit_retail_plans", "Submit up to two distinct sequences of potential retail actions.", "plans",
-                  {"type": "array", "minItems": 1, "maxItems": 2, "items": {
-                      "type": "array", "minItems": 1, "maxItems": 4, "items": ACTION}})
-REVIEW_TOOL = _tool("choose_retail_plan", "Select one plan by zero-based index. Use -1 to abstain.", "index",
-                    {"type": "integer", "enum": [-1, 0, 1]})
+PLAN_TOOL = _tool("submit_retail_plans", "Submit primary and fallback plans as two separate action lists.",
+                  {key: {"type": "array", "maxItems": 4, "items": ACTION} for key in ("primary", "fallback")})
+REVIEW_TOOL = _tool("choose_retail_plan", "Select one plan by zero-based index. Use -1 to abstain.",
+                    {"index": {"type": "integer", "enum": [-1, 0, 1]}})
 
 PLAN_PROMPT = (
     "You are the planning agent. Submit the requested primary sequence and any distinct, explicitly authorized "
     "fallback through the native submit_retail_plans tool. Use only verified order, item, catalog and payment IDs. "
     "Map every applicable operation in a sequence, including all orders. For a refund preference fallback, keep the "
-    "items and orders unchanged and use each order's original payment method. The executor draft is tentative. "
-    "Action keys are name and args. Return args: order_id, item_ids, payment_method_id. Exchange adds new_item_ids. "
-    "Cancellation args: order_id and reason ('ordered by mistake' or 'no longer needed'). "
+    "items and orders unchanged and use each order's original_payment_method_id. Changing a refund method is still a return. "
+    "The executor draft is tentative. Return steps have four flat keys: name, order_id, item_ids, payment_method_id. "
+    "Exchange also needs new_item_ids. Cancellation uses name, order_id, reason. "
+    "Put the alternatives in separate primary and fallback lists. Each list is the whole sequence for that alternative. "
+    "Use an empty list for an alternative you cannot infer. "
     "When the customer asks for a fallback and the first branch has a genuine candidate, submit both. "
     "Do not invent substitute products or silently omit requested actions. Emit exactly one native call."
 )
@@ -49,26 +53,31 @@ REVIEW_PROMPT = (
 )
 
 
-def parse_native_payload(response, tool, key):
+def parse_native_payload(response, tool):
     if response.invalid_tool_calls or response.response_metadata.get("done_reason") == "length" or len(response.tool_calls) != 1:
         return None
     call = response.tool_calls[0]
-    return call["args"].get(key) if call["name"] == tool["function"]["name"] and set(call["args"]) == {key} else None
+    required = tool["function"]["parameters"]["required"]
+    return call["args"] if call["name"] == tool["function"]["name"] and set(call["args"]) == set(required) else None
 
 
 def candidate_plans(value):
-    if not isinstance(value, list) or not 1 <= len(value) <= 2:
+    if value is None:
         return []
     plans = []
-    for plan in value:
-        if not isinstance(plan, list) or not 1 <= len(plan) <= 4:
+    for branch in ("primary", "fallback"):
+        rows = value[branch]
+        if not isinstance(rows, list) or len(rows) > 4:
             return []
-        for action in plan:
-            if (not isinstance(action, dict) or set(action) != {"name", "args"}
-                    or not isinstance(action["name"], str) or action["name"] not in TEAM_ACTIONS
-                    or not valid_arguments(action["name"], action["args"])):
+        plan = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str) or row["name"] not in TEAM_ACTIONS:
                 return []
-        if plan not in plans:
+            args = {key: value for key, value in row.items() if key != "name"}
+            if not valid_arguments(row["name"], args):
+                return []
+            plan.append({"name": row["name"], "args": args})
+        if plan and plan not in plans:
             plans.append(plan)
     return plans
 
@@ -134,7 +143,10 @@ def live_evidence(messages, user_id):
             if message.name == "get_order_details":
                 order = json.loads(message.content)["data"]
                 if order["user_id"] == user_id:
-                    orders[order["order_id"]] = {key: order[key] for key in ("order_id", "items", "status", "payment_history")}
+                    summary = {key: order[key] for key in ("order_id", "items", "status")}
+                    if order["payment_history"]:
+                        summary["original_payment_method_id"] = order["payment_history"][0]["payment_method_id"]
+                    orders[order["order_id"]] = summary
             elif message.name == "get_product_details":
                 product = json.loads(message.content)["data"]
                 products[product["product_id"]] = {key: product[key] for key in ("product_id", "name", "variants")}
