@@ -6,12 +6,25 @@ from collections import Counter
 
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from retailflow.tools import invoke, valid_arguments
+from retailflow.tools import SCHEMAS, invoke, valid_arguments
 from retailflow.upstream.data_model import RetailDB
 
 
 TEAM_ACTIONS = {"cancel_pending_order", "return_delivered_order_items", "exchange_delivered_order_items"}
 CONDITIONAL = re.compile(r"\b(?:if|unless|otherwise|whichever|instead)\b", re.I)
+OPERATIONS = re.compile(r"\b(?:return|exchange|cancel)\b", re.I)
+CROSS_ORDER_PAYMENT = re.compile(r"\b(?:(?:other|another) order|each other)['’]s (?:original )?payment method\b", re.I)
+EXCLUDED_OPERATIONS = re.compile(r"\b(?:do not|don['’]t|never|without)\s+(?:return|exchange|cancel)\b"
+                                 r"(?:\s+(?:or|nor)\s+(?:return|exchange|cancel)\b)*", re.I)
+
+
+def needs_plan_comparison(customer):
+    """Route competing business operations and cross-order refund alternatives."""
+    if not CONDITIONAL.search(customer):
+        return False
+    requested = EXCLUDED_OPERATIONS.sub("", customer)
+    operations = {name.lower() for name in OPERATIONS.findall(requested)}
+    return len(operations) > 1 or ("return" in operations and bool(CROSS_ORDER_PAYMENT.search(requested)))
 
 ITEM_IDS = {"type": "array", "items": {"type": "string"}, "minItems": 1}
 ACTION = {"type": "object", "properties": {"name": {"type": "string", "enum": sorted(TEAM_ACTIONS)},
@@ -63,25 +76,37 @@ def parse_native_payload(response, tool):
     return call["args"] if call["name"] == tool["function"]["name"] and set(call["args"]) == set(required) else None
 
 
-def candidate_plans(value):
+def candidate_plans(value, previous=None):
     if value is None:
-        return []
+        return [], ["Call submit_retail_plans exactly once with primary and fallback lists."]
     plans = []
     for branch in ("primary", "fallback"):
         rows = value[branch]
         if not isinstance(rows, list) or len(rows) > 4:
-            return []
+            return [], [f"{branch} must contain at most four action objects."]
+        original_rows = previous.get(branch) if previous else None
+        if isinstance(original_rows, list) and original_rows and (len(original_rows) != len(rows) or any(
+                isinstance(original, dict) and isinstance(original.get("name"), str) and original["name"] in TEAM_ACTIONS
+                and (not isinstance(repaired, dict) or repaired.get("name") != original["name"])
+                for original, repaired in zip(original_rows, rows))):
+            return [], [f"Repair must preserve the action sequence in the submitted {branch} branch."]
         plan = []
-        for row in rows:
+        for index, row in enumerate(rows, start=1):
             if not isinstance(row, dict) or not isinstance(row.get("name"), str) or row["name"] not in TEAM_ACTIONS:
-                return []
+                return [], [f"{branch} step {index} needs a supported action name."]
             args = {key: value for key, value in row.items() if key != "name"}
             if not valid_arguments(row["name"], args):
-                return []
+                expected = SCHEMAS[row["name"]]
+                missing = sorted(expected.keys() - args.keys())
+                unexpected = sorted(args.keys() - expected.keys())
+                fields = ", ".join(sorted(expected))
+                return [], [f"{branch} step {index} ({row['name']}) requires {fields}. "
+                            f"Missing fields: {missing}. Unexpected fields: {unexpected}. "
+                            "Use nonempty strings and nonempty lists of strings for item IDs."]
             plan.append({"name": row["name"], "args": args})
         if plan and plan not in plans:
             plans.append(plan)
-    return plans
+    return plans, []
 
 
 def simulate_plans(session, verified_order_ids, plans, verified_catalog=()):

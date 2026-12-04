@@ -213,9 +213,9 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
     from retailflow.cancel_goals import GOAL_TOOL, GOAL_PROMPT, validate_goal, goal_progress
     from retailflow.cancel_goals import GOAL_REFERENCE_TOOL, GOAL_REFERENCE_PROMPT, goal_reference_input, resolve_goal_references
     from retailflow.receipts import confirmed_returns
-    from retailflow.counterfactual import (CONDITIONAL, PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL,
+    from retailflow.counterfactual import (PLAN_PROMPT, PLAN_TOOL, REVIEW_PROMPT, REVIEW_TOOL,
                                            STAGE_TOOL, STAGE_TOOL_NAME, TEAM_ACTIONS, active_plan, candidate_plans, live_evidence,
-                                           parse_native_payload, simulate_plans)
+                                           needs_plan_comparison, parse_native_payload, simulate_plans)
 
     config = config or {}
     team_enabled = config.get("counterfactual_team", False)
@@ -237,6 +237,10 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         start = next((i for i in range(len(messages) - 1, -1, -1)
                       if messages[i].additional_kwargs.get("request_start")), 0)
         return messages[start:]
+
+    def customer_text(messages):
+        return "\n".join(message.content for message in messages
+                         if isinstance(message, HumanMessage) and isinstance(message.content, str))
 
     async def review_counterfactual(state: RetailState, runtime: Runtime[Context]):
         calls = state["messages"][-1].tool_calls
@@ -279,7 +283,21 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         reason = "counterfactual_budget"
         if state["model_calls"] + 2 < available_calls:
             evidence["executor_draft"] = report["executor_draft"]
-            plans = candidate_plans(await role_call("planner", PLAN_PROMPT, evidence, PLAN_TOOL))
+            submission = await role_call("planner", PLAN_PROMPT, evidence, PLAN_TOOL)
+            plans, errors = candidate_plans(submission)
+            if errors:
+                report["validation_errors"] = errors
+                spent = state["model_calls"] + metrics.get("team_model_calls", 0)
+                if not report.get("budget_failure") and spent + 3 <= available_calls:
+                    repaired = await role_call(
+                        "planner_repair", PLAN_PROMPT + "\nRepair the rejected native arguments using the validation errors. "
+                        "Preserve the submitted action sequence in every branch. Keep the customer's conditions and established facts. "
+                        "A malformed branch has not been proven ineligible.",
+                        {**evidence, "rejected_submission": submission, "validation_errors": errors}, PLAN_TOOL,
+                    )
+                    plans, errors = candidate_plans(repaired, previous=submission)
+                    if errors:
+                        report["repair_validation_errors"] = errors
             reason = "counterfactual_no_valid_plans"
             if plans:
                 simulations = simulate_plans(session, verified, plans, evidence["verified_catalog"])
@@ -1042,8 +1060,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                             "status": "needs_confirmation", "request": proposal}
             if kind:
                 if (kind == "proposal" and team_enabled and reviewed_plan is None and session["user_id"]
-                        and any(isinstance(message, HumanMessage) and CONDITIONAL.search(message.content)
-                                for message in active_messages)
+                        and needs_plan_comparison(customer_text(active_messages))
                         and live_evidence(active_messages, session["user_id"])["verified_orders"]):
                     response.additional_kwargs["unverified_proposal_draft"] = True
                     persist(state, [response])
@@ -1492,15 +1509,17 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             calls = state["messages"][-1].tool_calls
             if len(calls) == 1 and calls[0]["name"] in TEAM_ACTIONS | {"transfer_to_human_agents"}:
                 active = active_request(state["messages"])
-                customer = "\n".join(message.content for message in active
-                                     if isinstance(message, HumanMessage) and isinstance(message.content, str))
+                customer = customer_text(active)
                 handoff = calls[0]["name"] == "transfer_to_human_agents"
-                if CONDITIONAL.search(customer) and (not handoff or (
-                        re.search(r"\b(?:return|exchange|cancel)\b", customer, re.I)
-                        and not re.search(r"\b(?:human|representative|supervisor)\b", customer, re.I))):
+                if needs_plan_comparison(customer) and (not handoff or not re.search(r"\b(?:human|representative|supervisor)\b", customer, re.I)):
                     session = environment.load_session(thread_id)
                     if (session["user_id"] and active_plan(active, session["user_id"]) is None
                             and (not handoff or live_evidence(active, session["user_id"])["verified_orders"])):
+                        previous = session["last_receipt"]
+                        if previous and previous["name"] == calls[0]["name"]:
+                            receipt = environment.receipt_for_proposal(thread_id, previous["result"]["proposal_id"])
+                            if receipt and receipt["args"] == calls[0]["args"]:
+                                return "tools"
                         return "counterfactual"
         return "tools" if state["status"] == "running" else "__end__"
 

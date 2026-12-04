@@ -19,6 +19,59 @@ def action(args):
     return {"name": RETURN, "args": args}
 
 
+@pytest.mark.parametrize("constraint", ["", " Do not cancel the order."])
+def test_catalog_preference_keeps_native_exchange_proposal(tmp_path, constraint):
+    order_id = "#W2378156"
+    exchange = {"order_id": order_id, "item_ids": ["1151293680", "4983901480"],
+                "new_item_ids": ["7706410293", "7747408585"], "payment_method_id": "credit_card_9513926"}
+    worker, _, config = runtime(tmp_path, [
+        call("find_user_id_by_name_zip", {"first_name": "Yusuf", "last_name": "Rossi", "zip": "19122"}, "identity"),
+        call("get_order_details", {"order_id": order_id}, "order"),
+        call("exchange_delivered_order_items", exchange, "native"),
+        AIMessage(content="The preview is ready."),
+    ], counterfactual_team=True)
+    result = asyncio.run(worker.run_turn("preference", {"kind": "message", "text":
+        f"Yusuf Rossi ZIP 19122. Exchange the keyboard in {order_id} for clicky switches, keeping RGB and full size. "
+        "If unavailable, no backlight is acceptable. Also exchange the thermostat to Google Home compatibility."
+        + constraint}, config))
+    assert result["status"] == "needs_confirmation" and result["request"]["args"] == exchange
+    assert "counterfactual" not in result["usage"]
+    assert worker.environment.get_order("preference", order_id)["status"] == "delivered"
+
+
+def test_replayed_confirmed_fallback_uses_original_receipt(tmp_path):
+    order_id = "#W3361211"
+    args = {"order_id": order_id, "reason": "no longer needed"}
+    worker, _, config = runtime(tmp_path, [
+        call("ask_user", {"fields": ["identity"], "question": "Your name and ZIP?"}, "who"),
+        call("find_user_id_by_name_zip", {"first_name": "Aarav", "last_name": "Lee", "zip": "85025"}, "identity"),
+        call("get_order_details", {"order_id": order_id}, "order"),
+        call("cancel_pending_order", args, "repeat"),
+        AIMessage(content="The cancellation was accepted."),
+    ], counterfactual_team=True)
+
+    async def run():
+        thread = "cancel-fallback"
+        first = await worker.run_turn(thread, {"kind": "message", "text":
+            "Change my luggage set to a coat. If that cannot be done, return that item; "
+            "if that is also impossible, cancel the whole order."}, config)
+        assert first["status"] == "needs_input", first["text"]
+        identified = await worker.run_turn(thread, {"kind": "message", "text":
+            "You are Aarav Lee. You live in Phoenix, AZ 85025."}, config)
+        assert identified["status"] == "needs_input" and identified["request"]["fields"] == ["cancel_reason"]
+        staged = await worker.run_turn(thread, {"kind": "message", "text": "I no longer need it."}, config)
+        assert staged["status"] == "needs_confirmation", staged["text"]
+        pid = staged["request"]["proposal_id"]
+        final = await worker.run_turn(thread, {"kind": "confirmation", "proposal_id": pid, "accepted": True}, config)
+        assert final["status"] == "answered"
+        assert "counterfactual" not in final["usage"]
+        assert worker.environment.receipt_for_proposal(thread, pid)["args"] == args
+        with worker.environment.storage.transaction() as db:
+            assert db.execute("SELECT COUNT(*) FROM receipts WHERE thread = ?", (thread,)).fetchone()[0] == 1
+
+    asyncio.run(run())
+
+
 def test_stage_trigger_without_reviewed_plan_cannot_propose(tmp_path):
     worker, _, config = runtime(tmp_path, [
         call("find_user_id_by_email", {"email": "mia.garcia2723@example.com"}, "identity"),
@@ -87,7 +140,8 @@ def test_simulation_isolates_branches_and_checks_order_access(tmp_path):
     assert simulate_plans(session, {target}, exchange, [catalog])[0]["feasible"]
 
 
-@pytest.mark.parametrize("outcome", ["complete", "revise", "unsafe_selection", "premature_handoff", "proposal_in_prose"])
+@pytest.mark.parametrize("outcome", ["complete", "revise", "unsafe_selection", "premature_handoff", "proposal_in_prose",
+                                     "repair_plan", "repair_budget", "repair_drops_primary"])
 def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
     draft = {**FIRST, "payment_method_id": OTHER["payment_method_id"]}
     fallback = [action(FIRST), action(OTHER)]
@@ -98,30 +152,39 @@ def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
         (call("transfer_to_human_agents", {"summary": "Cannot refund to the other order's payment method."}, "draft")
          if outcome == "premature_handoff" else AIMessage(content="Please confirm if you would like to proceed with the return.")
          if outcome == "proposal_in_prose" else call(RETURN, draft, "draft")),
-        call("submit_retail_plans", {"primary": [{"name": RETURN, **draft}],
+        *([call("submit_retail_plans", {"primary": [{"name": RETURN, "order_id": FIRST_ORDER,
+                                                    "item_ids": FIRST["item_ids"]}], "fallback": []}, "invalid-plan")]
+          if outcome in {"repair_plan", "repair_budget", "repair_drops_primary"} else []),
+        call("submit_retail_plans", {"primary": [] if outcome == "repair_drops_primary" else [{"name": RETURN, **draft}],
                                       "fallback": [{"name": step["name"], **step["args"]} for step in fallback]}, "plans"),
         call("choose_retail_plan", {"index": 0 if outcome == "unsafe_selection" else 1}, "review"),
         call("stage_reviewed_action", {}, "stage-first"),
         *([call("get_order_details", {"order_id": OTHER_ORDER}, "new-read")] if outcome == "revise" else []),
         (call(RETURN, OTHER, "stage-other") if outcome == "revise" else call("stage_reviewed_action", {}, "stage-other")),
         AIMessage(content="The two return requests were recorded."),
-    ], max_model_calls_per_turn=10, counterfactual_team=True, return_receipt_response=True)
+    ], max_model_calls_per_turn=7 if outcome == "repair_budget" else 10,
+        counterfactual_team=True, return_receipt_response=True)
 
     async def run():
         thread = "two-returns"
         result = await worker.run_turn(thread, {"kind": "message", "text":
             "My email is mia.garcia2723@example.com. Return everything in both my orders to the other order's "
             "payment method. If that is not permitted, explain why and return each to its original payment method instead."}, config)
-        if outcome == "unsafe_selection":
+        if outcome in {"unsafe_selection", "repair_budget", "repair_drops_primary"}:
             assert result["status"] == "failed"
             assert worker.environment.pending_proposal(thread) is None
             assert worker.environment.get_order(thread, FIRST_ORDER)["status"] == "delivered"
+            assert result["usage"]["team_model_calls"] == (1 if outcome == "repair_budget" else 2)
             return
         assert result["status"] == "needs_confirmation" and result["request"]["args"] == FIRST
-        assert result["usage"]["team_model_calls"] == 2
+        assert result["usage"]["team_model_calls"] == (3 if outcome == "repair_plan" else 2)
+        if outcome == "repair_plan":
+            roles = result["usage"]["counterfactual"]["roles"]
+            assert [role["role"] for role in roles] == ["planner", "planner_repair", "verifier"]
+            assert "payment_method_id" in json.loads(roles[1]["input"][-1]["data"]["content"])["validation_errors"][0]
         assert result["usage"]["counterfactual"]["selected_index"] == 1
         assert [plan["feasible"] for plan in result["usage"]["counterfactual"]["simulations"]] == [False, True]
-        assert len(model.inputs) == 7
+        assert len(model.inputs) == (8 if outcome == "repair_plan" else 7)
         assert len(model.inputs[-1]) == 2
         assert json.loads(model.inputs[-1][-1].content) == {"operation": RETURN, "order_id": FIRST_ORDER}
         assert [bound["function"]["name"] for bound in model.bound_tools] == ["stage_reviewed_action"]

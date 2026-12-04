@@ -42,7 +42,7 @@ DEMO_THREAD="cancel-$(date +%Y%m%d-%H%M%S)"
 
 ## 条件方案预演
 
-开启 `--team` 后，执行 Agent 遇到条件性取消、退货或换货的原生草案，可以把它交给规划 Agent 和验证 Agent。规划 Agent 提交候选步骤，应用在独立业务副本上运行真实的零售规则。验证 Agent 根据模拟结果和客户条件选择方案，执行 Agent 再为当前步骤发起独立确认。用户改口时，未确认的提案会失效。
+开启 `--team` 后，执行 Agent 可以把相互冲突的取消、退货、换货要求或跨订单退款备选交给规划 Agent 和验证 Agent。规划 Agent 提交候选步骤，应用在独立业务副本上运行真实的零售规则。验证 Agent 根据模拟结果和客户条件选择方案，执行 Agent 再为当前步骤发起独立确认。用户改口时，未确认的提案会失效。
 
 ```bash
 .venv/bin/python -m retailflow.cli chat --team --thread "team-$(date +%s)" \
