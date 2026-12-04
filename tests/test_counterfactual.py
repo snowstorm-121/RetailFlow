@@ -19,6 +19,29 @@ def action(args):
     return {"name": RETURN, "args": args}
 
 
+def test_store_serializes_same_thread_without_blocking_other_sessions(tmp_path):
+    from retailflow.storage import Storage
+
+    first = Storage(tmp_path / "retail.sqlite")
+    second = Storage(tmp_path / "retail.sqlite")
+
+    async def run():
+        entered = []
+
+        async def turn(thread):
+            async with second.turn_lock(thread):
+                entered.append(thread)
+
+        async with first.turn_lock("same"):
+            pending = asyncio.create_task(turn("same"))
+            await asyncio.wait_for(turn("different"), timeout=1)
+            assert entered == ["different"] and not pending.done()
+        await asyncio.wait_for(pending, timeout=1)
+        assert entered == ["different", "same"]
+
+    asyncio.run(run())
+
+
 def test_simulation_isolates_branches_and_checks_order_access(tmp_path):
     from conftest import STATE_REF
     from retailflow.counterfactual import simulate_plans
@@ -52,7 +75,7 @@ def test_simulation_isolates_branches_and_checks_order_access(tmp_path):
     assert simulate_plans(session, {target}, exchange, [catalog])[0]["feasible"]
 
 
-@pytest.mark.parametrize("outcome", ["complete", "revise", "unsafe_selection", "premature_handoff"])
+@pytest.mark.parametrize("outcome", ["complete", "revise", "unsafe_selection", "premature_handoff", "proposal_in_prose"])
 def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
     draft = {**FIRST, "payment_method_id": OTHER["payment_method_id"]}
     fallback = [action(FIRST), action(OTHER)]
@@ -61,7 +84,8 @@ def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
         call("get_order_details", {"order_id": FIRST_ORDER}, "first-read"),
         call("get_order_details", {"order_id": OTHER_ORDER}, "other-read"),
         (call("transfer_to_human_agents", {"summary": "Cannot refund to the other order's payment method."}, "draft")
-         if outcome == "premature_handoff" else call(RETURN, draft, "draft")),
+         if outcome == "premature_handoff" else AIMessage(content="Please confirm if you would like to proceed with the return.")
+         if outcome == "proposal_in_prose" else call(RETURN, draft, "draft")),
         call("submit_retail_plans", {"plans": [[action(draft)], fallback]}, "plans"),
         call("choose_retail_plan", {"index": 0 if outcome == "unsafe_selection" else 1}, "review"),
         call(RETURN, FIRST, "stage-first"),
@@ -74,7 +98,7 @@ def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
         thread = "two-returns"
         result = await worker.run_turn(thread, {"kind": "message", "text":
             "My email is mia.garcia2723@example.com. Return everything in both my orders to the other order's "
-            "payment method. If that is not permitted, return each to its original payment method instead."}, config)
+            "payment method. If that is not permitted, explain why and return each to its original payment method instead."}, config)
         if outcome == "unsafe_selection":
             assert result["status"] == "failed"
             assert worker.environment.pending_proposal(thread) is None
@@ -106,6 +130,7 @@ def test_team_previews_then_executes_only_confirmed_actions(tmp_path, outcome):
                                               "accepted": True}, resumed_config)
         assert final["status"] == "answered"
         assert all(order in final["text"] for order in (FIRST_ORDER, OTHER_ORDER))
+        assert "Payment method should be the original payment method" in final["text"]
         assert worker.environment.get_order(thread, OTHER_ORDER)["status"] == "return requested"
 
     asyncio.run(run())

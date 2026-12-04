@@ -2,7 +2,7 @@
 
 本地零售业务 Agent，基于 LangGraph、Ollama 和固定版 τ2-bench retail 模拟环境，支持订单查询、取消、退货、待处理订单的商品与地址修改、账户默认地址修改，以及已送达订单的换货申请。
 
-[业务演示](#业务演示) · [主要改造](#主要改造) · [执行流程](#执行流程) · [快速开始](#快速开始) · [Langfuse 可观测性](#langfuse-可观测性) · [设计说明](docs/architecture.md)
+[业务演示](#业务演示) · [条件方案预演](#条件方案预演) · [主要改造](#主要改造) · [执行流程](#执行流程) · [快速开始](#快速开始) · [Langfuse 可观测性](#langfuse-可观测性) · [设计说明](docs/architecture.md)
 
 项目把模型决策和业务提交分开：模型选择工具、提出操作；应用检查身份和权限，展示具体提案，收到用户确认后才修改订单。SQLite 保存业务快照与执行回执，用于进程恢复和重复执行保护。
 
@@ -39,6 +39,18 @@ DEMO_THREAD="cancel-$(date +%Y%m%d-%H%M%S)"
 换货时，Agent 需要先查询原订单和同款商品规格；提案会展示旧／新商品、规格、价差与支付方式。用户确认后记录 `exchange requested`。换货提交后的回执由应用根据实际状态生成，原始模型回答保留在轨迹中。此本地模拟环境不实际结算差价、不发货；同一订单的退货或换货只能申请一次，需先收集完整需求。
 
 [完整演示与结果检查](docs/demos.md)。实际模型可能选错工具或提前结束，业务是否完成要看工具结果与最终状态，不能只看回复文字。
+
+## 条件方案预演
+
+开启 `--team` 后，执行 Agent 遇到条件性取消、退货或换货的原生草案，可以把它交给规划 Agent 和验证 Agent。规划 Agent 提交候选步骤，应用在独立业务副本上运行真实的零售规则。验证 Agent 根据模拟结果和客户条件选择方案，执行 Agent 再为当前步骤发起独立确认。用户改口时，未确认的提案会失效。
+
+```bash
+.venv/bin/python -m retailflow.cli chat --team --thread "team-$(date +%s)" \
+  --config configs/local.json \
+  --message "My email is mia.garcia2723@example.com. Return everything in both my orders and refund each order to the other order's payment method. If that is not permitted, explain why and use each order's original payment method."
+```
+
+本地轨迹从 `usage.counterfactual` 查看候选、各步模拟结果和验证 Agent 的选择，再用提案 ID 对照实际回执。三个角色共用本地模型和调用预算。首版启用范围、恢复行为和实验命令见[执行架构](docs/architecture.md#条件方案预演)。
 
 ## 主要改造
 

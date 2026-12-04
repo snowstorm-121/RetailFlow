@@ -166,5 +166,11 @@ def active_plan(messages, user_id):
                     if step < len(actions) and proposed.get(proposal_id) == actions[step]:
                         step += 1
                         seen.add(proposal_id)
-            return {"remaining": actions[step:], "completed": step}
+            request_start = next((offset for offset in range(index - 1, -1, -1)
+                                  if messages[offset].additional_kwargs.get("request_start")), 0)
+            explain = any(isinstance(customer, HumanMessage) and isinstance(customer.content, str)
+                          and re.search(r"\b(?:explain|tell me) why\b", customer.content, re.I)
+                          for customer in messages[request_start:index])
+            return {"remaining": actions[step:], "completed": step,
+                    "rejections": plan.get("rejections", []) if explain else []}
     return None

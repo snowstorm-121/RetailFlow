@@ -239,11 +239,12 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         return messages[start:]
 
     async def review_counterfactual(state: RetailState, runtime: Runtime[Context]):
-        held = state["messages"][-1].tool_calls[0]
+        calls = state["messages"][-1].tool_calls
+        held = calls[0] if calls else None
         session = environment.load_session(thread_id)
         evidence = live_evidence(active_request(state["messages"]), session["user_id"])
         verified = {order["order_id"] for order in evidence["verified_orders"]}
-        report = {"executor_draft": {key: held[key] for key in ("name", "args")}, "roles": []}
+        report = {"executor_draft": {key: held[key] for key in ("name", "args")} if held else None, "roles": []}
         metrics["counterfactual"] = report
         available_calls = min(max_model_calls, config.get("episode_calls_remaining", max_model_calls))
 
@@ -290,14 +291,19 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                 reason = "counterfactual_no_approved_plan"
                 if type(decision) is int and 0 <= decision < len(plans) and simulations[decision]["feasible"]:
                     report["selected_index"] = decision
-                    selected = {"user_id": session["user_id"], "actions": plans[decision]}
+                    selected = {"user_id": session["user_id"], "actions": plans[decision],
+                                "rejections": [{"order_id": step["order_id"], "reason": step["reason"]}
+                                               for simulation in simulations for step in simulation["steps"]
+                                               if step["code"] == "POLICY_DENIED"]}
         reason = report.get("budget_failure", reason)
-        feedback = ToolMessage(
-            name=held["name"], tool_call_id=held["id"], status="error",
-            content=json.dumps({"ok": False, "code": "COUNTERFACTUAL_REVIEWED" if selected else reason,
-                                "message": "This draft did not stage a proposal. Use only the reviewed next step."}),
-            additional_kwargs={"counterfactual_plan": selected} if selected else {},
-        )
+        metadata = {"counterfactual_plan": selected} if selected else {}
+        explanation = "This draft did not stage a proposal. Use only the reviewed next step."
+        if held:
+            feedback = ToolMessage(name=held["name"], tool_call_id=held["id"], status="error", additional_kwargs=metadata,
+                                   content=json.dumps({"ok": False, "code": "COUNTERFACTUAL_REVIEWED" if selected else reason,
+                                                       "message": explanation}))
+        else:
+            feedback = SystemMessage(content=explanation, additional_kwargs=metadata)
         persist(state, [feedback])
         status = ("repairing" if selected else "budget_exceeded"
                   if report.get("budget_failure") or reason == "counterfactual_budget" else "failed")
@@ -1022,6 +1028,13 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                     return {"messages": [response, marker], "model_calls": state["model_calls"] + 1,
                             "status": "needs_confirmation", "request": proposal}
             if kind:
+                if (kind == "proposal" and team_enabled and reviewed_plan is None and session["user_id"]
+                        and any(isinstance(message, HumanMessage) and CONDITIONAL.search(message.content)
+                                for message in active_messages)
+                        and live_evidence(active_messages, session["user_id"])["verified_orders"]):
+                    response.additional_kwargs["unverified_proposal_draft"] = True
+                    persist(state, [response])
+                    return {"messages": [response], "model_calls": state["model_calls"] + 1, "status": "reviewing_plan"}
                 reason = {"empty": "empty_model_response", "proposal": "proposal_not_created",
                           "tool_binding": "model_reported_unavailable_tool",
                           "information": "information_request_not_structured"}[kind]
@@ -1455,6 +1468,8 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
         return {"messages": [message], "status": status, "request": request}
 
     def after_model(state: RetailState):
+        if state["status"] == "reviewing_plan":
+            return "counterfactual"
         if state["status"] == "repairing":
             return "model"
         if team_enabled and state["status"] == "running":

@@ -376,6 +376,13 @@ class RetailRuntime:
                     break
         if confirmed_outcome and status in {"failed", "budget_exceeded"}:
             text = "The confirmed action is committed in the local business state. Reply generation stopped: " + text
+        if config.get("counterfactual_team", False) and confirmed_outcome and status == "answered":
+            from retailflow.counterfactual import active_plan
+            plan = active_plan(messages, self.environment.load_session(thread_id)["user_id"])
+            if plan and not plan["remaining"] and plan["rejections"]:
+                notes = dict.fromkeys(f"{step['order_id']}: {step['reason'].rstrip('.')}" for step in plan["rejections"])
+                text += " The alternative was rejected during preview. " + ". ".join(notes) + "."
+                messages.append(AIMessage(content=text, additional_kwargs={"application_rendered_receipt": True}))
         self._save_messages(thread_id, messages)
         metadata.update(last_status=status, last_failure_reason=failure_reason)
         self._save_runtime(thread_id, metadata)
