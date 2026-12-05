@@ -19,6 +19,16 @@ def action(args):
     return {"name": RETURN, "args": args}
 
 
+def test_planner_repair_reports_invalid_fields_across_both_branches():
+    from retailflow.counterfactual import candidate_plans
+
+    incomplete = {"name": RETURN, "order_id": FIRST_ORDER, "item_ids": FIRST["item_ids"]}
+    plans, errors = candidate_plans({"primary": [incomplete, incomplete], "fallback": [incomplete]})
+    assert not plans
+    assert [error.split(" (")[0] for error in errors] == ["primary step 1", "primary step 2", "fallback step 1"]
+    assert all("Missing fields: ['payment_method_id']" in error for error in errors)
+
+
 @pytest.mark.parametrize("constraint", ["", " Do not cancel the order."])
 def test_catalog_preference_keeps_native_exchange_proposal(tmp_path, constraint):
     order_id = "#W2378156"

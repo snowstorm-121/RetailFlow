@@ -55,6 +55,8 @@ PLAN_PROMPT = (
     "The executor draft is tentative. Return steps have four flat keys: name, order_id, item_ids, payment_method_id. "
     "Exchange also needs new_item_ids. Cancellation uses name, order_id, reason. "
     "Put the alternatives in separate primary and fallback lists. Each list is the whole sequence for that alternative. "
+    "When the customer asks to choose between mutually exclusive operations, put each complete option in its own list. "
+    "Group multiple items of the same order and operation into one step. "
     "Use an empty list for an alternative you cannot infer. "
     "When the customer asks for a fallback and the first branch has a genuine candidate, submit both. "
     "Do not invent substitute products or silently omit requested actions. Emit exactly one native call."
@@ -79,34 +81,38 @@ def parse_native_payload(response, tool):
 def candidate_plans(value, previous=None):
     if value is None:
         return [], ["Call submit_retail_plans exactly once with primary and fallback lists."]
-    plans = []
+    plans, errors = [], []
     for branch in ("primary", "fallback"):
         rows = value[branch]
         if not isinstance(rows, list) or len(rows) > 4:
-            return [], [f"{branch} must contain at most four action objects."]
+            errors.append(f"{branch} must contain at most four action objects.")
+            continue
         original_rows = previous.get(branch) if previous else None
         if isinstance(original_rows, list) and original_rows and (len(original_rows) != len(rows) or any(
                 isinstance(original, dict) and isinstance(original.get("name"), str) and original["name"] in TEAM_ACTIONS
                 and (not isinstance(repaired, dict) or repaired.get("name") != original["name"])
                 for original, repaired in zip(original_rows, rows))):
-            return [], [f"Repair must preserve the action sequence in the submitted {branch} branch."]
+            errors.append(f"Repair must preserve the action sequence in the submitted {branch} branch.")
+            continue
         plan = []
         for index, row in enumerate(rows, start=1):
             if not isinstance(row, dict) or not isinstance(row.get("name"), str) or row["name"] not in TEAM_ACTIONS:
-                return [], [f"{branch} step {index} needs a supported action name."]
+                errors.append(f"{branch} step {index} needs a supported action name.")
+                continue
             args = {key: value for key, value in row.items() if key != "name"}
             if not valid_arguments(row["name"], args):
                 expected = SCHEMAS[row["name"]]
                 missing = sorted(expected.keys() - args.keys())
                 unexpected = sorted(args.keys() - expected.keys())
                 fields = ", ".join(sorted(expected))
-                return [], [f"{branch} step {index} ({row['name']}) requires {fields}. "
-                            f"Missing fields: {missing}. Unexpected fields: {unexpected}. "
-                            "Use nonempty strings and nonempty lists of strings for item IDs."]
+                errors.append(f"{branch} step {index} ({row['name']}) requires {fields}. "
+                              f"Missing fields: {missing}. Unexpected fields: {unexpected}. "
+                              "Use nonempty strings and nonempty lists of strings for item IDs.")
+                continue
             plan.append({"name": row["name"], "args": args})
         if plan and plan not in plans:
             plans.append(plan)
-    return plans, []
+    return ([], errors) if errors else (plans, [])
 
 
 def simulate_plans(session, verified_order_ids, plans, verified_catalog=()):
