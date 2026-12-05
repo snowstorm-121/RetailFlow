@@ -1015,6 +1015,9 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                 text, re.I))
             return_clause = re.search(r"(?:^|[.!?]\s+)(?:please )?return\s+([^.!?\n]+)", opening, re.I)
             return_order_ids = set(re.findall(r"#W\d+", return_clause[1].upper())) if return_clause else set()
+            # Resolve "return it" only against a product named in the preceding sentence.
+            return_referent = (re.split(r"[.!?]\s+", opening[:return_clause.start()])[-1]
+                               if return_clause and re.match(r"it\b", return_clause[1], re.I) else "")
             return_confirmation = bool(
                 isinstance(text, str) and session.get("user_id") and return_clause and len(return_order_ids) <= 1
                 and not re.search(r"\b(?:if|unless|until|before|after|provided|only when)\b", return_clause[1], re.I)
@@ -1023,7 +1026,9 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                                  opening[return_clause.end():], re.I)
                 and re.search(r"\bconfirm (?:if|whether) you (?:want|wish|would like) to "
                               r"(?:proceed with returning|return)\b"
-                              r"|\bconfirm\s*:\s*\n[ \t>*_+\-✅]*return\b", text, re.I)
+                              r"|\bconfirm\s*:\s*\n[ \t>*_+\-✅]*return\b"
+                              r"|\b(?:I|we) will (?:create|proceed with creating) a return proposal\b"
+                              r"|\breturn request(?: for [^.!?\n]{1,90})? is (?:now )?in progress\b", text, re.I)
                 and any(isinstance(message, ToolMessage) and message.name == "get_order_details"
                         and message.status == "success"
                         and (order := json.loads(message.content)["data"])["status"] == "delivered"
@@ -1031,7 +1036,9 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                         and session["business"]["orders"].get(order["order_id"], {}).get("status") == "delivered"
                         and (order["order_id"] in return_order_ids if return_order_ids else
                              any(re.search(r"\b" + re.escape(item["name"].rsplit(maxsplit=1)[-1]) + r"\b",
-                                           return_clause[1], re.I) for item in order["items"]))
+                                           return_clause[1], re.I)
+                                 or re.search(r"\b" + re.escape(item["name"]) + r"\b", return_referent, re.I)
+                                 for item in order["items"]))
                         for message in active_messages)
             )
             kind = ("empty" if not text else "proposal" if return_confirmation or (proposal_missing and explicit_confirmation) else

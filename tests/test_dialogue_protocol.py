@@ -245,6 +245,27 @@ def test_direct_return_confirmation_cannot_finish_without_a_proposal(tmp_path):
     assert worker.environment.get_order('a', '#W2378156')['status'] == 'delivered'
 
 
+def test_return_progress_claim_recovers_to_native_confirmation(tmp_path):
+    order_id = '#W2378156'
+    args = {'order_id': order_id, 'item_ids': ['4202497723'], 'payment_method_id': 'credit_card_9513926'}
+    draft = 'I will proceed with creating a return proposal. Your return request for the vacuum cleaner is now in progress.'
+    worker, model, config = runtime(tmp_path, [
+        call('find_user_id_by_name_zip', {'first_name': 'Yusuf', 'last_name': 'Rossi', 'zip': '19122'}, 'identity'),
+        call('get_order_details', {'order_id': order_id}, 'order'),
+        AIMessage(content=draft),
+        call('return_delivered_order_items', args, 'proposal'),
+    ], isolated_proposal_repair=True)
+    result = asyncio.run(worker.run_turn('a', {'kind': 'message', 'text':
+        'Yusuf Rossi, 19122. The vacuum cleaner I received is broken. Please return it to the original payment method. '
+        'Tell me whether I could return the other item too, but do not process that one.'}, config))
+    assert result['status'] == 'needs_confirmation'
+    assert result['request']['args'] == args
+    assert model.inputs[-1][-1].additional_kwargs.get('protocol_retry_input')
+    assert draft not in model.inputs[-1][-1].content
+    assert worker.environment.get_order('a', order_id)['status'] == 'delivered'
+    assert worker.environment.receipt_for_proposal('a', result['request']['proposal_id']) is None
+
+
 def test_confirmed_gift_card_receipt_exposes_actual_refund_facts(tmp_path):
     worker, model, config = runtime(tmp_path, [
         call('find_user_id_by_name_zip', {'first_name': 'Emma', 'last_name': 'Smith', 'zip': '10192'}, 'identity'),
