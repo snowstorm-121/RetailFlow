@@ -208,7 +208,7 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
                                         item_change_targets, item_order_excluded, other_order_return, preserved_variant_conflicts,
                                         preferred_variant_matches, product_order_candidates, requested_variants,
                                         single_item_exchange, wrong_item_target)
-    from retailflow.address_followups import (advisory_opening, explicit_address_steps, matching_variants,
+    from retailflow.address_followups import (address_receipt_opening, advisory_opening, explicit_address_steps, matching_variants,
                                               processing_guarantee_fact, verified_address_reply)
     from retailflow.cancel_goals import GOAL_TOOL, GOAL_PROMPT, validate_goal, goal_progress
     from retailflow.cancel_goals import GOAL_REFERENCE_TOOL, GOAL_REFERENCE_PROMPT, goal_reference_input, resolve_goal_references
@@ -1140,20 +1140,22 @@ def make_retail_graph(environment, thread_id, model_factory, metrics, max_model_
             if receipts and session.get("user_id"):
                 order_reads = []
                 source_order_id = None
+                answer_request = opening
                 if not copy and any(receipt["name"] == "modify_user_address" for receipt in receipts):
+                    answer_request = opening or address_receipt_opening(active_messages)
                     for message in active_messages:
                         if isinstance(message, ToolMessage) and message.name == "get_order_details":
                             read = json.loads(message.content)
                             if read.get("ok"):
                                 order_reads.append(read["data"])
-                    references = set(re.findall(r"#W\d+", opening.upper()))
-                    if not references and re.search(r"\baddress\b", opening, re.I):
+                    references = set(re.findall(r"#W\d+", answer_request.upper()))
+                    if not references and re.search(r"\baddress\b", answer_request, re.I):
                         owned = session["business"]["users"][session["user_id"]]["orders"]
-                        candidates = address_order_candidates(opening, session["business"], session["user_id"], owned)
+                        candidates = address_order_candidates(answer_request, session["business"], session["user_id"], owned)
                         references = {row["order_id"] for row in candidates}
                     if len(references) == 1:
                         source_order_id = references.pop()
-                grounded = verified_address_reply(opening, receipts, order_reads, session["user_id"], copy, source_order_id)
+                grounded = verified_address_reply(answer_request, receipts, order_reads, session["user_id"], copy, source_order_id)
                 if grounded is not None:
                     metrics["original_model_answer"] = response.content
                     metrics["application_rendered_receipt"] = True

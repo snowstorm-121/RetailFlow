@@ -2,11 +2,12 @@
 
 import json
 import re
+from collections import Counter
 from decimal import Decimal
 
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from retailflow.address_followups import advisory_opening
+from retailflow.address_followups import advisory_opening, clarification_replies
 from retailflow.preproposal import requested_variants
 
 
@@ -46,9 +47,39 @@ def _verified_catalogs(active, products):
             if catalog["variants"] == products.get(key, {}).get("variants")}
 
 
+def return_receipt_items(order):
+    """Use the confirmed quantity of each item ID, including repeated variants."""
+    counts = Counter(order["return_items"])
+    selected, remaining = [], []
+    for item in order["items"]:
+        if counts[item["item_id"]]:
+            selected.append(item)
+            counts[item["item_id"]] -= 1
+        else:
+            remaining.append(item)
+    subtotal = sum((Decimal(str(item["price"])) for item in selected), Decimal(0))
+    return selected, remaining, subtotal
+
+
 def return_exchange_savings_reply(messages, order, products):
     """Report both prices when the same order permits only the confirmed return."""
     active, opening = _active_request(messages)
+    returned, _, refund = return_receipt_items(order)
+    if not opening and len(returned) == 1:
+        replies = list(clarification_replies(active))
+        if replies:
+            initial = replies[0][0]
+            item = re.escape(returned[0]["name"])
+            customer = [initial]
+            for reply, fields in replies[1:]:
+                if "return_items" in fields and fields <= {"return_items", "exchange_items", "refund_method"} and initial in reply:
+                    clarification = rf"(?:Only (?:the|my) {item}\.\s*)?"
+                    if "refund_method" in fields:
+                        clarification += r"(?:The original payment method\.?)?"
+                    if re.fullmatch(clarification, reply.replace(initial, "", 1).strip(), re.I):
+                        reply = initial
+                customer.append(reply)
+            opening = advisory_opening(customer)
     comparison = re.fullmatch(
         r"(?:please )?return (?:my|the) ([a-z -]+) and exchange (?:my|the) ([a-z , -]+?) "
         r"to their cheapest versions\. I want both; if only one option is possible, "
@@ -58,7 +89,6 @@ def return_exchange_savings_reply(messages, order, products):
     if not comparison:
         return ""
     wanted = [name.strip() for name in re.split(r",\s*|\s+and\s+", comparison[2].casefold())]
-    returned = [item for item in order["items"] if item["item_id"] in order["return_items"]]
     if (len(returned) != 1 or returned[0]["name"].casefold() != comparison[1].casefold()
             or len(wanted) != len(set(wanted)) or comparison[1].casefold() in wanted):
         return ""
@@ -75,7 +105,6 @@ def return_exchange_savings_reply(messages, order, products):
         if not lowest:
             return ""
         savings += Decimal(str(item["price"])) - Decimal(str(lowest[0]["price"]))
-    refund = Decimal(str(returned[0]["price"]))
     exchange = f"save ${savings:.2f}" if savings >= 0 else f"cost an extra ${-savings:.2f}"
     if refund > savings:
         comparison = "The return saves more."

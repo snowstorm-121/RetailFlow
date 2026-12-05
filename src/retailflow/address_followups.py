@@ -1,6 +1,9 @@
 """Read-only hints for explicit order references in compound address requests."""
 
+import json
 import re
+
+from langchain_core.messages import HumanMessage, ToolMessage
 
 
 def advisory_opening(customer_messages):
@@ -27,6 +30,30 @@ def advisory_opening(customer_messages):
     )
     return customer_messages[0] if all(acknowledgement.fullmatch(text.strip()) or text == customer_messages[0]
                                        for text in customer_messages[1:]) else ""
+
+
+def clarification_replies(messages):
+    """Pair a customer reply with the immediately preceding native clarification."""
+    for index, message in enumerate(messages):
+        if not isinstance(message, HumanMessage) or not isinstance(message.content, str):
+            continue
+        fields = set()
+        previous = messages[index - 1] if index else None
+        if isinstance(previous, ToolMessage) and previous.name == "ask_user" and previous.status == "success":
+            result = json.loads(previous.content)
+            if result.get("code") == "NEEDS_INPUT":
+                fields = set(result["data"]["fields"])
+        yield message.content, fields
+
+
+def address_receipt_opening(messages):
+    replies = list(clarification_replies(messages))
+    if not replies or not re.search(r"\baccount default\b", replies[0][0], re.I):
+        return ""
+    initial = replies[0][0]
+    return advisory_opening([initial, *(initial if fields == {"address"} and re.fullmatch(
+        r"Please look up the (?:shipping )?address as I described\.?", text.strip(), re.I) else text
+        for text, fields in replies[1:])])
 
 
 def explicit_address_steps(text):

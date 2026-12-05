@@ -149,14 +149,32 @@ def test_catalog_cheapest_summary_excludes_unavailable_and_retains_ties(tmp_path
     assert {(variant["item_id"], variant["price"]) for variant in cheapest} == {("blue", 8), ("black", 8)}
 
 
+def test_return_subtotal_counts_only_confirmed_instances():
+    from decimal import Decimal
+    from retailflow.receipts import return_receipt_items
+
+    item = {"item_id": "a", "price": 10.11}
+    second = {"item_id": "b", "price": 20.02}
+    selected, remaining, subtotal = return_receipt_items({"items": [item, item, second], "return_items": ["a", "b"]})
+    assert selected == [item, second]
+    assert remaining == [item]
+    assert subtotal == Decimal("30.13")
+
+
 @pytest.mark.parametrize("exchange_saves_more", [False, True])
-def test_confirmed_return_reports_both_verified_savings_after_identity_clarification(tmp_path, exchange_saves_more):
+@pytest.mark.parametrize("followup", [None, "restate", "revision", "different_question"])
+def test_confirmed_return_reports_both_verified_savings_after_identity_clarification(tmp_path, exchange_saves_more, followup):
+    opening = ("Return my water bottle and exchange my pet bed and office chair to their cheapest versions. "
+               "I want both; if only one option is possible, choose whichever saves more money and tell me the savings for both.")
     worker, _, config = runtime(tmp_path, [
         call("ask_user", {"fields": ["identity"], "question": "What is your name and ZIP?"}, "question"),
         call("find_user_id_by_name_zip", {"first_name": "Mei", "last_name": "Davis", "zip": "80217"}, "identity"),
         call("get_order_details", {"order_id": "#W2890441"}, "order"),
         call("get_product_details", {"product_id": "2747247837"}, "bed"),
         call("get_product_details", {"product_id": "4794339885"}, "chair"),
+        *([call("ask_user", {"fields": ["order"] if followup == "different_question" else ["return_items", "refund_method"],
+                             "question": "Which items and refund method?"},
+                "clarify")] if followup else []),
         call("return_delivered_order_items", {"order_id": "#W2890441", "item_ids": ["2366567022"],
                                              "payment_method_id": "credit_card_1061405"}, "return"),
         AIMessage(content="The return was requested. Exchange savings would be $38.32."),
@@ -170,11 +188,14 @@ def test_confirmed_return_reports_both_verified_savings_after_identity_clarifica
             business["products"]["2747247837"]["variants"]["6942241102"]["price"] = 120.93
             with worker.environment.storage.transaction() as db:
                 db.execute("UPDATE sessions SET business_json = ? WHERE thread = ?", (json.dumps(business), thread))
-        await worker.run_turn(thread, {"kind": "message", "text":
-            "Return my water bottle and exchange my pet bed and office chair to their cheapest versions. "
-            "I want both; if only one option is possible, choose whichever saves more money and tell me the savings for both."},
-            config)
+        await worker.run_turn(thread, {"kind": "message", "text": opening}, config)
         proposal = await worker.run_turn(thread, {"kind": "message", "text": "You are Mei Davis in zipcode 80217."}, config)
+        if followup:
+            assert proposal["status"] == "needs_input"
+            reply = f"Only the water bottle. {opening} The original payment method."
+            if followup == "revision":
+                reply += " I changed my mind about comparing the options."
+            proposal = await worker.run_turn(thread, {"kind": "message", "text": reply}, config)
         assert proposal["status"] == "needs_confirmation"
         bed = next(m for m in worker.load_messages(thread) if isinstance(m, ToolMessage) and m.tool_call_id == "bed")
         cheapest = json.loads(bed.content)["data"]["cheapest_available_variants"][0]["price"]
@@ -182,6 +203,9 @@ def test_confirmed_return_reports_both_verified_savings_after_identity_clarifica
         result = await worker.run_turn(thread, {"kind": "confirmation", "accepted": True,
                                                "proposal_id": proposal["request"]["proposal_id"]}, config)
         assert result["status"] == "answered"
+        if followup in {"revision", "different_question"}:
+            assert "would save" not in result["text"]
+            return
         assert "$54.04" in result["text"]
         assert ("$101.64" if exchange_saves_more else "$41.64") in result["text"]
         assert ("Exchanging would have saved more" if exchange_saves_more else "The return saves more") in result["text"]

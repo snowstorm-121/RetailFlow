@@ -209,12 +209,15 @@ def test_confirmed_item_change_corrects_real_charge_wording(tmp_path, label):
     asyncio.run(run())
 
 
-def test_default_address_receipt_survives_invalid_repeat_and_reports_verified_order(tmp_path):
+@pytest.mark.parametrize("delegate_lookup", [None, "address", "order"])
+def test_default_address_receipt_survives_invalid_repeat_and_reports_verified_order(tmp_path, delegate_lookup):
     address = {"address1": "943 Maple Drive", "address2": "Suite 356", "city": "Chicago",
                "state": "IL", "country": "USA", "zip": "60621"}
     args = {"user_id": "lucas_santos_6600", **address}
     agent, _, config = runtime(tmp_path, [
         call("find_user_id_by_name_zip", {"first_name": "Lucas", "last_name": "Santos", "zip": "80239"}, "identity"),
+        *([call("ask_user", {"fields": [delegate_lookup], "question": "Which address should I look up?"}, "clarify")]
+          if delegate_lookup else []),
         call("get_order_details", {"order_id": "#W7895761"}, "source"),
         call("modify_user_address", args, "default"),
         call("modify_user_address", {key: value for key, value in args.items() if key != "country"}, "invalid-repeat"),
@@ -226,11 +229,17 @@ def test_default_address_receipt_survives_invalid_repeat_and_reports_verified_or
             "I'm Lucas Santos ZIP 80239. Tell me the shipping address, tracking number and whether the order for "
             "my daughter in Chicago is still in transit. Also check the tablet storage in that order. "
             "Set my account default to my daughter's shipping address from the order."}, config)
+        if delegate_lookup:
+            assert first["status"] == "needs_input"
+            first = await agent.run_turn("receipt", {"kind": "message", "text": "Please look up the address as I described."}, config)
         return await agent.run_turn("receipt", {"kind": "confirmation", "accepted": True,
                                                "proposal_id": first["request"]["proposal_id"]}, config)
 
     result = asyncio.run(run())
     assert result["status"] == "answered"
+    if delegate_lookup == "order":
+        assert "Account default address updated" not in result["text"]
+        return
     for fact in ("Account default address updated", "943 Maple Drive", "840887978435", "delivered", "64GB"):
         assert fact in result["text"]
     assert "unable" not in result["text"]

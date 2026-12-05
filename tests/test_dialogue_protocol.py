@@ -388,12 +388,14 @@ def test_return_receipt_response_uses_committed_items_and_policy(tmp_path):
         AIMessage(content='Refund arrives in 5 days. Remaining items can be returned later.'),
     ], return_receipt_response=True)
     first = asyncio.run(worker.run_turn('a', {'kind': 'message', 'text':
-        'Yusuf Rossi, 19122. Return headphones in #W2378156 to original payment.'}, config))
+        'Yusuf Rossi, 19122. Return headphones in #W2378156 to original payment. How much money would I get back?'}, config))
     assert first['status'] == 'needs_confirmation'
     result = asyncio.run(worker.run_turn('a', {'kind': 'confirmation',
         'proposal_id': first['request']['proposal_id'], 'accepted': True}, config))
     assert '5 days' not in result['text']
     assert 'Headphones' in result['text']
+    headphones = next(item for item in worker.environment.get_order('a', '#W2378156')['items'] if item['item_id'] == '4202497723')
+    assert f"Requested refund at order prices: ${headphones['price']:.2f}" in result['text']
     assert 'No refund arrival date' in result['text']
     assert 'not eligible for another return' in result['text']
     assert result['usage']['model_calls'] == 1

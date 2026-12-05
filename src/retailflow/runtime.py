@@ -18,7 +18,7 @@ from react_agent.context import Context
 from react_agent.graph import make_retail_graph
 from react_agent.utils import load_chat_model
 from retailflow.environment import RetailEnvironment
-from retailflow.receipts import confirmed_returns, mixed_item_receipt_reply, return_exchange_savings_reply
+from retailflow.receipts import confirmed_returns, mixed_item_receipt_reply, return_exchange_savings_reply, return_receipt_items
 from retailflow.cancel_goals import is_explicit_all_pending_request
 from retailflow.upstream.paths import RETAIL_DB_PATH
 
@@ -277,11 +277,12 @@ class RetailRuntime:
         elif (config.get("return_receipt_response", False) and confirmed_outcome
                 and status == "answered" and confirmed_outcome.get("data", {}).get("status") == "return requested"):
             order = confirmed_outcome["data"]
-            selected = set(order["return_items"])
-            returned = ", ".join(f"{item['name']} ({item['item_id']})" for item in order["items"] if item["item_id"] in selected)
-            remaining = ", ".join(f"{item['name']} ({item['item_id']})" for item in order["items"] if item["item_id"] not in selected)
+            selected, other_items, subtotal = return_receipt_items(order)
+            returned = ", ".join(f"{item['name']} ({item['item_id']})" for item in selected)
+            remaining = ", ".join(f"{item['name']} ({item['item_id']})" for item in other_items)
             metrics["original_model_answer"] = text
             text = (f"Return requested for order {order['order_id']}: {returned}. "
+                    f"Requested refund at order prices: ${subtotal:.2f}. "
                     f"Selected refund method: {order['return_payment_method_id']}. "
                     "The refund is not settled. No refund arrival date is established. "
                     "This order is not eligible for another return or amendment after this request. ")
